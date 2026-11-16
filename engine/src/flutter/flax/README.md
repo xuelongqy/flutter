@@ -146,7 +146,7 @@ V8 retains its default foreground queues. Worker tasks notify the owning Dart na
 port; only the owning thread pumps tasks and drains microtasks. Notifications are
 unregistered before Context destruction, including late asynchronous Wasm completion.
 
-V8, JSI and CppGC link statically into `Flutter.framework`; no standalone JS engine
+V8, the concrete Flax bridge and CppGC link statically into `Flutter.framework`; no standalone JS engine
 library or archive is packaged in the app. `FlaxV8Notices` preserves the exact SDK
 manifest and upstream notices. iOS requires no JS JIT entitlement. Consumers target iOS
 16.3 or later and use Flutter's ordinary local-engine flags:

@@ -94,31 +94,18 @@ if (flax_enable_runtime) {
       deps = [ ":ffi" ]
     }
     sources += [
-      "native/jsi/jsi/jsi.cpp",
       "native/src/joint_gc.cc",
-      "native/v8-jsi/src/MurmurHash.cpp",
-      "native/v8-jsi/src/jsi_abi/JsiAbiRuntime.cpp",
-      "native/v8-jsi/src/jsi_abi/jsi_abi_v8.cpp",
-      "native/v8-jsi/src/v8_core.cpp",
+      "native/src/v8/session.cpp",
+      "native/src/v8/v8_core.cpp",
       "native/v8_engine.cpp",
     ]
-    include_dirs += [
-      "native/jsi",
-      "native/v8-jsi/src",
-    ]
-    defines += [
-      "FLAX_ENGINE_ID=2",
-      "JSI_VERSION=20",
-      "JSI_NOEXCEPT_15=noexcept",
-      "JSI_CONST_10=const",
-      "JSI_NO_CONST_3=",
-    ]
+    defines += [ "FLAX_ENGINE_ID=2" ]
     configs += [
       ":sdk",
       "//build/config/compiler:enable_exceptions",
     ]
 
-    # ponytail: migrate deprecated vendor APIs when updating the V8 JSI adapter.
+    # V8 SDK upgrades can deprecate embedder APIs before their replacement ships.
     cflags_cc = [ "-Wno-error=deprecated-declarations" ]
     public_configs = [ ":sdk" ]
     if (is_mac) {

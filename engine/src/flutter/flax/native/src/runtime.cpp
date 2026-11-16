@@ -4,18 +4,6 @@ bool flaxFfiExperimentInstalled(FlaxRuntime*);
 void flaxFfiExperimentShutdown(FlaxRuntime*);
 #endif
 #include <dart_flax_api.h>
-#include "engine.h"
-#include "flax/engine_binding.h"
-#include "flax/engine_execution.h"
-#include "flax/engine_gc.h"
-#include "flax/engine_images.h"
-#include "flax/engine_modules.h"
-#include "flax/engine_webgpu.h"
-#include "flax/engine_workers.h"
-#include "flutter/fml/build_config.h"
-#include "flutter/lib/ui/ui_dart_state.h"
-#include "joint_gc.h"
-#include "third_party/tonic/scopes/dart_isolate_scope.h"
 
 #include <atomic>
 #include <climits>
@@ -29,51 +17,62 @@ void flaxFfiExperimentShutdown(FlaxRuntime*);
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
 #include "canvas_decoder.inc"
+#include "engine.h"
+#include "flax/engine_binding.h"
+#include "flax/engine_execution.h"
+#include "flax/engine_gc.h"
+#include "flax/engine_images.h"
+#include "flax/engine_modules.h"
+#include "flax/engine_webgpu.h"
+#include "flax/engine_workers.h"
+#include "flax/webgpu_begin_pass.h"
+#include "flutter/fml/build_config.h"
+#include "flutter/lib/ui/ui_dart_state.h"
+#include "joint_gc.h"
+#include "third_party/tonic/scopes/dart_isolate_scope.h"
 #include "value_id.h"
 
-namespace fbjsi = facebook::jsi;
+using flax::asArray;
+using flax::asFunction;
+using flax::asObject;
+using flax::call;
+using flax::get;
+using flax::local;
+using flax::set;
+using flax::str;
+using flax::str16;
+using flax::V8Info;
+using flax::V8Value;
 struct BoundValue;
 struct FlaxStartup;
 void cancelStartup(FlaxRuntime*);
 void sharePreparedHeap();
 
 struct ProxyMember {
-  fbjsi::String name;
-  fbjsi::PropNameID key;
+  v8::Global<v8::String> name;
   uint32_t kind;
-  size_t minimum;
-  size_t maximum;
-  fbjsi::Value base;
+  size_t minimum, maximum;
+  v8::Global<v8::Value> base;
   bool fallback;
 };
 
 struct FlaxRuntime {
-  ~FlaxRuntime() {
-    cancelStartup(this);
-    if (js)
-      flax::closeEngineRuntime(*js);
-  }
+  ~FlaxRuntime();
   Dart_Isolate owner = Dart_CurrentIsolate();
   std::recursive_mutex mutex;
   size_t depth = 0;
-  bool disposing = false;
-  bool cold = true;
-  bool detached = false;
+  bool disposing = false, cold = true, detached = false;
   int64_t wakeupPort = 0;
-  std::unique_ptr<fbjsi::Runtime> js;
-  // Declared after js so references are released before the engine.
-  std::unique_ptr<fbjsi::Function> byteView;
-  std::unique_ptr<fbjsi::Function> arrayBufferConstructor;
-  std::unique_ptr<fbjsi::Function> bigIntConstructor;
-  std::unique_ptr<fbjsi::Function> bigIntText;
-  std::unique_ptr<fbjsi::Function> bufferView;
-  std::unique_ptr<fbjsi::Function> memberLookup;
+  std::unique_ptr<flax::V8Session> js;
+  v8::Global<v8::Function> byteView, arrayBufferConstructor, bigIntConstructor,
+      bigIntText, bufferView, memberLookup;
   std::vector<std::unique_ptr<ProxyMember>> members;
-  std::unordered_map<FlaxValueId, fbjsi::Value> values;
+  std::unordered_map<FlaxValueId, v8::Global<v8::Value>> values;
   std::unordered_map<FlaxValueId, BoundValue*> boundValues;
   std::shared_ptr<FlaxStartup> startup;
-  std::shared_ptr<const fbjsi::PreparedJavaScript> preparedEntry;
+  std::shared_ptr<flax::PreparedScript> preparedEntry;
   std::string preparedSource, preparedUrl;
 };
 
@@ -101,32 +100,24 @@ struct BridgeError : std::runtime_error {
 };
 
 void clearError(FlaxError* error) noexcept {
-  if (!error)
-    return;
+  if (!error) return;
   std::free(error->message);
   std::free(error->stack);
   *error = {};
 }
 
 uint8_t* copyBytes(const uint8_t* data, size_t length) noexcept {
-  if (!length)
-    return nullptr;
-  if (!data)
-    return nullptr;
+  if (!length) return nullptr;
+  if (!data) return nullptr;
   auto* result = static_cast<uint8_t*>(std::malloc(length));
-  if (result)
-    std::memcpy(result, data, length);
+  if (result) std::memcpy(result, data, length);
   return result;
 }
 
-void setError(FlaxError* error,
-              int32_t code,
-              const uint8_t* message,
-              size_t messageLength,
-              const uint8_t* stack,
+void setError(FlaxError* error, int32_t code, const uint8_t* message,
+              size_t messageLength, const uint8_t* stack,
               size_t stackLength) noexcept {
-  if (!error)
-    return;
+  if (!error) return;
   clearError(error);
   error->code = code;
   error->message = copyBytes(message, messageLength);
@@ -135,9 +126,7 @@ void setError(FlaxError* error,
   error->stack_length = error->stack ? stackLength : 0;
 }
 
-int32_t fail(FlaxError* error,
-             int32_t code,
-             const std::string& message,
+int32_t fail(FlaxError* error, int32_t code, const std::string& message,
              const std::string& stack = {}) noexcept {
   setError(error, code, reinterpret_cast<const uint8_t*>(message.data()),
            message.size(), reinterpret_cast<const uint8_t*>(stack.data()),
@@ -151,10 +140,8 @@ int32_t protect(FlaxError* error, Action action) noexcept {
   try {
     action();
     return FLAX_OK;
-  } catch (const fbjsi::JSError& e) {
-    return fail(error, FLAX_JS_ERROR, e.getMessage(), e.getStack());
-  } catch (const fbjsi::JSIException& e) {
-    return fail(error, FLAX_JS_ERROR, e.what());
+  } catch (const flax::V8Error& e) {
+    return fail(error, FLAX_JS_ERROR, e.message, e.stack);
   } catch (const BridgeError& e) {
     return fail(error, e.code, e.what());
   } catch (const std::exception& e) {
@@ -167,6 +154,8 @@ int32_t protect(FlaxError* error, Action action) noexcept {
 struct Entry {
   FlaxRuntime& runtime;
   std::unique_lock<std::recursive_mutex> lock;
+  std::unique_ptr<flax::V8Scope> scope;
+  std::optional<v8::TryCatch> errors;
   explicit Entry(FlaxRuntime* runtime, bool allow_preparation = false)
       : runtime(*runtime), lock(runtime->mutex, std::try_to_lock) {
     if (!lock.owns_lock()) {
@@ -181,105 +170,124 @@ struct Entry {
     if (!allow_preparation) {
       if (runtime->startup)
         throw BridgeError(FLAX_STATE_ERROR, "Runtime is preparing JavaScript");
-      if (!runtime->detached)
-        flax::JointHeap::CheckPreparation();
+      if (!runtime->detached) flax::JointHeap::CheckPreparation();
       runtime->cold = false;
+    }
+    // Preparation polling/cancellation must never wait on the worker's Locker.
+    if (!allow_preparation) {
+      auto* isolate = runtime->js->isolate;
+      // Host callbacks already run in this Context. Reuse their HandleScope so
+      // returned Local values remain valid until V8 consumes the ReturnValue.
+      if (v8::Isolate::GetCurrent() != isolate || !isolate->InContext() ||
+          isolate->GetCurrentContext() != runtime->js->getContextLocal())
+        scope = std::make_unique<flax::V8Scope>(runtime->js.get());
+      errors.emplace(isolate);
     }
     ++runtime->depth;
   }
   ~Entry() {
-    if (--runtime.depth == 0)
-      flax::notifyEngineWork(*runtime.js);
+    if (errors && errors->HasCaught()) errors->ReThrow();
+    if (--runtime.depth == 0) flax::notifyEngineWork(*runtime.js);
   }
 };
 
 template <typename Action>
-int32_t enter(FlaxRuntime* runtime,
-              FlaxError* error,
-              Action action,
+int32_t enter(FlaxRuntime* runtime, FlaxError* error, Action action,
               bool allow_preparation = false) noexcept {
   return protect(error, [&] {
-    if (!runtime)
-      throw BridgeError(FLAX_STATE_ERROR, "Null runtime");
+    if (!runtime) throw BridgeError(FLAX_STATE_ERROR, "Null runtime");
     Entry entry(runtime, allow_preparation);
-    action();
+    try {
+      action();
+    } catch (const flax::V8PendingException&) {
+      if (entry.errors) throw flax::captureError(*entry.errors);
+      throw flax::V8Error("JavaScript preparation failed");
+    }
   });
 }
 
 std::string text(const uint8_t* data, size_t length) {
-  if (!length)
-    return {};
-  if (!data)
-    throw BridgeError(FLAX_ARGUMENT_ERROR, "Null string buffer");
+  if (!length) return {};
+  if (!data) throw BridgeError(FLAX_ARGUMENT_ERROR, "Null string buffer");
   return {reinterpret_cast<const char*>(data), length};
 }
 
-fbjsi::Value& value(FlaxRuntime* runtime, FlaxValueId id) {
+V8Value value(FlaxRuntime* runtime, FlaxValueId id) {
   auto found = runtime->values.find(id);
-  if (found == runtime->values.end()) {
+  if (found == runtime->values.end())
     throw BridgeError(FLAX_STATE_ERROR,
                       "Released value or foreign runtime value");
-  }
-  return found->second;
+  auto result = found->second.Get(runtime->js->isolate);
+  if (result.IsEmpty())
+    throw BridgeError(FLAX_STATE_ERROR, "JS peer has been collected");
+  return result;
 }
-
-FlaxValueId keep(FlaxRuntime* runtime, fbjsi::Value value) {
+FlaxValueId keep(FlaxRuntime* runtime, V8Value value) {
   const auto id = nextValue.next();
-  runtime->values.emplace(
-      id, flax::prepareEngineValue(*runtime->js, std::move(value)));
+  runtime->values.emplace(id,
+                          v8::Global<v8::Value>(runtime->js->isolate, value));
   return id;
 }
-
-fbjsi::Object object(FlaxRuntime* runtime, FlaxValueId id) {
-  auto& v = value(runtime, id);
-  if (!v.isObject())
+v8::Local<v8::Object> object(FlaxRuntime* runtime, FlaxValueId id) {
+  auto result = value(runtime, id);
+  if (!result->IsObject())
     throw BridgeError(FLAX_ARGUMENT_ERROR, "Expected an object");
-  return v.getObject(*runtime->js);
+  return result.As<v8::Object>();
 }
 
 const char16_t* utf16(const uint16_t* data, size_t length) {
-  if (!length)
-    return u"";
-  if (!data)
-    throw BridgeError(FLAX_ARGUMENT_ERROR, "Null UTF-16 buffer");
+  if (!length) return u"";
+  if (!data) throw BridgeError(FLAX_ARGUMENT_ERROR, "Null UTF-16 buffer");
   return reinterpret_cast<const char16_t*>(data);
 }
 
-fbjsi::PropNameID propertyName(FlaxRuntime* runtime,
-                               const uint16_t* name,
-                               size_t length) {
-  return fbjsi::PropNameID::forUtf16(*runtime->js, utf16(name, length), length);
+v8::Local<v8::String> propertyName(FlaxRuntime* runtime, const uint16_t* name,
+                                   size_t length) {
+  return str16(*runtime->js, utf16(name, length), length);
 }
-
 void clearRuntime(FlaxRuntime* runtime) {
-  runtime->values.clear();
-  runtime->byteView.reset();
-  runtime->arrayBufferConstructor.reset();
-  runtime->bigIntConstructor.reset();
-  runtime->bigIntText.reset();
-  runtime->bufferView.reset();
-  runtime->members.clear();
-  runtime->memberLookup.reset();
-  if (runtime->js)
+  if (!runtime->js) return;
+  {
+    // Teardown releases persistent roots without pumping queued JS work.
+    auto& js = *runtime->js;
+    v8::Locker locker(js.isolate);
+    v8::Isolate::Scope isolateScope(js.isolate);
+    v8::HandleScope handles(js.isolate);
+    v8::Context::Scope contextScope(js.getContextLocal());
+    runtime->values.clear();
+    runtime->preparedEntry.reset();
+    runtime->byteView.Reset();
+    runtime->arrayBufferConstructor.Reset();
+    runtime->bigIntConstructor.Reset();
+    runtime->bigIntText.Reset();
+    runtime->bufferView.Reset();
+    runtime->members.clear();
+    runtime->memberLookup.Reset();
     flax::closeEngineRuntime(*runtime->js);
+  }
   runtime->js.reset();
 }
 
 void initializeRuntime(FlaxRuntime* runtime) {
   runtime->js = runtime->detached ? flax::createDetachedRuntime()
                                   : flax::createEngineRuntime(&runtime->depth);
-  if (runtime->wakeupPort)
-    flax::setRuntimeWakeupPort(*runtime->js, runtime->wakeupPort);
-  runtime->arrayBufferConstructor = std::make_unique<fbjsi::Function>(
-      runtime->js->global().getPropertyAsFunction(*runtime->js, "ArrayBuffer"));
-  runtime->bigIntConstructor = std::make_unique<fbjsi::Function>(
-      runtime->js->global().getPropertyAsFunction(*runtime->js, "BigInt"));
-  runtime->bigIntText = std::make_unique<fbjsi::Function>(
-      runtime->bigIntConstructor->getPropertyAsObject(*runtime->js, "prototype")
-          .getPropertyAsFunction(*runtime->js, "toString"));
-  // Reinterpret views over the existing byte lease; no payload copy or GC
-  // path.
-  auto views = std::make_shared<fbjsi::StringBuffer>(R"JS((() => {
+  auto& js = *runtime->js;
+  flax::V8Scope scope(&js);
+  try {
+    if (runtime->wakeupPort)
+      flax::setRuntimeWakeupPort(js, runtime->wakeupPort);
+    auto arrayBuffer =
+        asFunction(js, get(js, js.getContextLocal()->Global(), "ArrayBuffer"));
+    auto bigInt =
+        asFunction(js, get(js, js.getContextLocal()->Global(), "BigInt"));
+    runtime->arrayBufferConstructor.Reset(js.isolate, arrayBuffer);
+    runtime->bigIntConstructor.Reset(js.isolate, bigInt);
+    runtime->bigIntText.Reset(
+        js.isolate,
+        asFunction(js, get(js, asObject(js, get(js, bigInt, "prototype")),
+                           "toString")));
+    runtime->bufferView.Reset(
+        js.isolate, asFunction(js, flax::evaluate(js, R"JS((() => {
     const constructors = [null, Int8Array, Uint8Array, Uint8ClampedArray,
       Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array,
       BigUint64Array, Float32Array, Float64Array, DataView];
@@ -323,13 +331,10 @@ void initializeRuntime(FlaxRuntime* runtime) {
       }
       return new constructors[kind](value, offset, length / widths[kind]);
     };
-  })())JS");
-  runtime->bufferView = std::make_unique<fbjsi::Function>(
-      runtime->js->evaluateJavaScript(views, "flax:shared-buffers")
-          .getObject(*runtime->js)
-          .getFunction(*runtime->js));
-  // Capture intrinsic getters: a view's own buffer/offset properties may lie.
-  auto helper = std::make_shared<fbjsi::StringBuffer>(R"JS((() => {
+  })())JS",
+                                                  "flax:shared-buffers")));
+    runtime->byteView.Reset(js.isolate,
+                            asFunction(js, flax::evaluate(js, R"JS((() => {
     const getter = (p, n) => Object.getOwnPropertyDescriptor(p, n).get;
     const typed = Object.getPrototypeOf(Uint8Array.prototype);
     const tb = getter(typed, 'buffer'), to = getter(typed, 'byteOffset');
@@ -344,18 +349,10 @@ void initializeRuntime(FlaxRuntime* runtime) {
       try { return [tb.call(v), to.call(v), tl.call(v)]; }
       catch (_) { return [db.call(v), dO.call(v), dl.call(v)]; }
     };
-  })())JS");
-  runtime->byteView = std::make_unique<fbjsi::Function>(
-      runtime->js->evaluateJavaScript(helper, "flax:bytes")
-          .getObject(*runtime->js)
-          .getFunction(*runtime->js));
-  // Capture intrinsics before application JS can replace them. Detection
-  // never invokes an accessor; a method getter is evaluated once by normal
-  // access.
-  runtime->memberLookup = std::make_unique<fbjsi::Function>(
-      runtime->js
-          ->evaluateJavaScript(
-              std::make_shared<fbjsi::StringBuffer>(R"JS((() => {
+  })())JS",
+                                                          "flax:bytes")));
+    runtime->memberLookup.Reset(
+        js.isolate, asFunction(js, flax::evaluate(js, R"JS((() => {
         const own = Object.getOwnPropertyDescriptor;
         const prototype = Object.getPrototypeOf;
         const get = Reflect.get, has = Reflect.has;
@@ -375,12 +372,12 @@ void initializeRuntime(FlaxRuntime* runtime) {
           }
           return -1;
         };
-      })())JS"),
-              "flax:member-lookup")
-          .getObject(*runtime->js)
-          .getFunction(*runtime->js));
+      })())JS",
+                                                  "flax:member-lookup")));
+  } catch (const flax::V8PendingException&) {
+    throw scope.error();
+  }
 }
-
 int32_t create(FlaxRuntime** output, FlaxError* error) {
   return protect(error, [&] {
     sharePreparedHeap();
@@ -395,8 +392,7 @@ int32_t create(FlaxRuntime** output, FlaxError* error) {
 
 int32_t destroy(FlaxRuntime* runtime, FlaxError* error) {
   return protect(error, [&] {
-    if (!runtime)
-      return;
+    if (!runtime) return;
     {
       std::unique_lock lock(runtime->mutex, std::try_to_lock);
       if (!lock.owns_lock() || runtime->depth != 0 || runtime->disposing) {
@@ -407,7 +403,6 @@ int32_t destroy(FlaxRuntime* runtime, FlaxError* error) {
         throw BridgeError(FLAX_STATE_ERROR, "FFI retirement is incomplete");
 #endif
       cancelStartup(runtime);
-      runtime->preparedEntry.reset();
       runtime->disposing = true;
       clearRuntime(runtime);
     }
@@ -416,125 +411,107 @@ int32_t destroy(FlaxRuntime* runtime, FlaxError* error) {
       auto it = runtimes.find(runtime->owner);
       if (it != runtimes.end()) {
         it->second.erase(runtime);
-        if (it->second.empty())
-          runtimes.erase(it);
+        if (it->second.empty()) runtimes.erase(it);
       }
     }
     delete runtime;
   });
 }
 
-int32_t evaluate(FlaxRuntime* runtime,
-                 const uint8_t* source,
-                 size_t sourceLength,
-                 const uint8_t* url,
-                 size_t urlLength,
-                 FlaxValueId* output,
-                 FlaxError* error) {
+int32_t evaluate(FlaxRuntime* runtime, const uint8_t* source,
+                 size_t sourceLength, const uint8_t* url, size_t urlLength,
+                 FlaxValueId* output, FlaxError* error) {
   return enter(runtime, error, [&] {
-    auto source_text = text(source, sourceLength);
-    auto source_url = text(url, urlLength);
-    if (runtime->preparedEntry && runtime->preparedSource == source_text &&
-        runtime->preparedUrl == source_url) {
+    auto sourceText = text(source, sourceLength),
+         sourceUrl = text(url, urlLength);
+    auto& js = *runtime->js;
+    V8Value result;
+    if (runtime->preparedEntry && runtime->preparedSource == sourceText &&
+        runtime->preparedUrl == sourceUrl) {
       auto compiled = std::move(runtime->preparedEntry);
       runtime->preparedSource.clear();
       runtime->preparedUrl.clear();
-      *output =
-          keep(runtime, runtime->js->evaluatePreparedJavaScript(compiled));
-    } else {
-      auto buffer =
-          std::make_shared<fbjsi::StringBuffer>(std::move(source_text));
-      *output =
-          keep(runtime, runtime->js->evaluateJavaScript(buffer, source_url));
-    }
+      result = local(compiled->script.Get(js.isolate)
+                         ->BindToCurrentContext()
+                         ->Run(js.getContextLocal()));
+    } else
+      result = flax::evaluate(js, sourceText, sourceUrl);
+    *output = keep(runtime, result);
+  });
+}
+int32_t globalObject(FlaxRuntime* runtime, FlaxValueId* output,
+                     FlaxError* error) {
+  return enter(runtime, error, [&] {
+    *output = keep(runtime, runtime->js->getContextLocal()->Global());
   });
 }
 
-int32_t globalObject(FlaxRuntime* runtime,
-                     FlaxValueId* output,
-                     FlaxError* error) {
-  return enter(runtime, error,
-               [&] { *output = keep(runtime, runtime->js->global()); });
-}
-
-int32_t makeValue(FlaxRuntime* runtime,
-                  int32_t kind,
-                  double number,
-                  const uint16_t* data,
-                  size_t length,
-                  FlaxValueId* output,
+int32_t makeValue(FlaxRuntime* runtime, int32_t kind, double number,
+                  const uint16_t* data, size_t length, FlaxValueId* output,
                   FlaxError* error) {
   return enter(runtime, error, [&] {
+    auto& js = *runtime->js;
+    V8Value result;
     switch (kind) {
       case FLAX_UNDEFINED:
-        *output = keep(runtime, fbjsi::Value::undefined());
+        result = v8::Undefined(js.isolate);
         break;
       case FLAX_NULL:
-        *output = keep(runtime, fbjsi::Value::null());
+        result = v8::Null(js.isolate);
         break;
       case FLAX_BOOLEAN:
-        *output = keep(runtime, fbjsi::Value(number != 0));
+        result = v8::Boolean::New(js.isolate, number != 0);
         break;
       case FLAX_NUMBER:
-        *output = keep(runtime, fbjsi::Value(number));
+        result = v8::Number::New(js.isolate, number);
         break;
       case FLAX_STRING:
-        *output = keep(runtime, fbjsi::String::createFromUtf16(
-                                    *runtime->js, utf16(data, length), length));
+        result = str16(js, utf16(data, length), length);
         break;
-      case FLAX_BIGINT:
-        *output = keep(
-            runtime,
-            runtime->bigIntConstructor->call(
-                *runtime->js, fbjsi::String::createFromUtf16(
-                                  *runtime->js, utf16(data, length), length)));
+      case FLAX_BIGINT: {
+        V8Value argument = str16(js, utf16(data, length), length);
+        result = call(js, runtime->bigIntConstructor.Get(js.isolate),
+                      v8::Undefined(js.isolate), &argument, 1);
         break;
+      }
       default:
         throw BridgeError(FLAX_ARGUMENT_ERROR, "Unsupported primitive kind");
     }
+    *output = keep(runtime, result);
   });
 }
-
-void describeValue(FlaxRuntime* runtime,
-                   const fbjsi::Value& v,
-                   FlaxValueInfo* info) {
+void describeValue(FlaxRuntime* runtime, V8Value value, FlaxValueInfo* info) {
   *info = {};
-  if (v.isUndefined())
+  auto& js = *runtime->js;
+  if (value->IsUndefined())
     info->kind = FLAX_UNDEFINED;
-  else if (v.isNull())
+  else if (value->IsNull())
     info->kind = FLAX_NULL;
-  else if (v.isBool()) {
+  else if (value->IsBoolean()) {
     info->kind = FLAX_BOOLEAN;
-    info->number = v.getBool();
-  } else if (v.isNumber()) {
+    info->number = value.As<v8::Boolean>()->Value();
+  } else if (value->IsNumber()) {
     info->kind = FLAX_NUMBER;
-    info->number = v.getNumber();
-  } else if (v.isString() || v.isBigInt()) {
-    info->kind = v.isBigInt() ? FLAX_BIGINT : FLAX_STRING;
-    auto& js = *runtime->js;
-    auto string = v.isBigInt() ? js.call(*runtime->bigIntText, v, nullptr, 0)
-                                     .getString(js)
-                                     .utf16(js)
-                               : v.getString(js).utf16(js);
+    info->number = value.As<v8::Number>()->Value();
+  } else if (value->IsString() || value->IsBigInt()) {
+    info->kind = value->IsBigInt() ? FLAX_BIGINT : FLAX_STRING;
+    auto text = flax::utf16(
+        js, value->IsBigInt() ? call(js, runtime->bigIntText.Get(js.isolate),
+                                     value, nullptr, 0)
+                              : value);
     info->string_data = reinterpret_cast<uint16_t*>(
-        copyBytes(reinterpret_cast<const uint8_t*>(string.data()),
-                  string.size() * sizeof(char16_t)));
-    if (!info->string_data && !string.empty())
-      throw std::bad_alloc();
-    info->string_length = string.size();
-  } else if (v.isObject()) {
-    info->kind = v.getObject(*runtime->js).isFunction(*runtime->js)
-                     ? FLAX_FUNCTION
-                     : FLAX_OBJECT;
-  } else {
+        copyBytes(reinterpret_cast<const uint8_t*>(text.data()),
+                  text.size() * sizeof(char16_t)));
+    if (!info->string_data && !text.empty()) throw std::bad_alloc();
+    info->string_length = text.size();
+  } else if (value->IsObject())
+    info->kind = value->IsFunction() ? FLAX_FUNCTION : FLAX_OBJECT;
+  else
     throw BridgeError(FLAX_ARGUMENT_ERROR,
                       "Symbol conversion is not implemented");
-  }
 }
 
-int32_t inspect(FlaxRuntime* runtime,
-                FlaxValueId id,
-                FlaxValueInfo* info,
+int32_t inspect(FlaxRuntime* runtime, FlaxValueId id, FlaxValueInfo* info,
                 FlaxError* error) {
   return enter(runtime, error,
                [&] { describeValue(runtime, value(runtime, id), info); });
@@ -542,42 +519,32 @@ int32_t inspect(FlaxRuntime* runtime,
 
 // Primitives cross by value; only objects need an owned table entry and GC
 // peer.
-void resultValue(FlaxRuntime* runtime,
-                 fbjsi::Value result,
-                 FlaxValueId* output,
+void resultValue(FlaxRuntime* runtime, V8Value result, FlaxValueId* output,
                  FlaxValueInfo* info) {
   describeValue(runtime, result, info);
-  if (result.isObject())
-    *output = keep(runtime, std::move(result));
+  if (result->IsObject()) *output = keep(runtime, std::move(result));
 }
 
-int32_t getPropertyResult(FlaxRuntime* runtime,
-                          FlaxValueId id,
-                          const uint16_t* name,
-                          size_t length,
-                          FlaxValueId* output,
-                          FlaxValueInfo* info,
+int32_t getPropertyResult(FlaxRuntime* runtime, FlaxValueId id,
+                          const uint16_t* name, size_t length,
+                          FlaxValueId* output, FlaxValueInfo* info,
                           FlaxError* error) {
   return enter(runtime, error, [&] {
     if (!output || !info)
       throw BridgeError(FLAX_ARGUMENT_ERROR, "Null property result");
     *output = 0;
     *info = {};
-    resultValue(
-        runtime,
-        object(runtime, id)
-            .getProperty(*runtime->js, propertyName(runtime, name, length)),
-        output, info);
+    resultValue(runtime,
+                get(*runtime->js, object(runtime, id),
+                    propertyName(runtime, name, length)),
+                output, info);
   });
 }
 
-int32_t cloneValue(FlaxRuntime* runtime,
-                   FlaxValueId id,
-                   FlaxValueId* output,
+int32_t cloneValue(FlaxRuntime* runtime, FlaxValueId id, FlaxValueId* output,
                    FlaxError* error) {
-  return enter(runtime, error, [&] {
-    *output = keep(runtime, fbjsi::Value(*runtime->js, value(runtime, id)));
-  });
+  return enter(runtime, error,
+               [&] { *output = keep(runtime, value(runtime, id)); });
 }
 
 int32_t releaseValue(FlaxRuntime* runtime, FlaxValueId id, FlaxError* error) {
@@ -592,67 +559,46 @@ int32_t releaseValue(FlaxRuntime* runtime, FlaxValueId id, FlaxError* error) {
   });
 }
 
-int32_t getProperty(FlaxRuntime* runtime,
-                    FlaxValueId id,
-                    const uint16_t* name,
-                    size_t length,
-                    FlaxValueId* output,
-                    FlaxError* error) {
+int32_t getProperty(FlaxRuntime* runtime, FlaxValueId id, const uint16_t* name,
+                    size_t length, FlaxValueId* output, FlaxError* error) {
   return enter(runtime, error, [&] {
-    *output = keep(
-        runtime,
-        object(runtime, id)
-            .getProperty(*runtime->js, propertyName(runtime, name, length)));
+    *output = keep(runtime, get(*runtime->js, object(runtime, id),
+                                propertyName(runtime, name, length)));
   });
 }
 
-int32_t setProperty(FlaxRuntime* runtime,
-                    FlaxValueId id,
-                    const uint16_t* name,
-                    size_t length,
-                    FlaxValueId input,
-                    FlaxError* error) {
+int32_t setProperty(FlaxRuntime* runtime, FlaxValueId id, const uint16_t* name,
+                    size_t length, FlaxValueId input, FlaxError* error) {
   return enter(runtime, error, [&] {
-    // Copy before a setter can reenter and mutate the handle table.
-    auto v = fbjsi::Value(*runtime->js, value(runtime, input));
-    object(runtime, id)
-        .setProperty(*runtime->js, propertyName(runtime, name, length), v);
+    // A Local is rooted across setters that reenter and erase retained IDs.
+    auto v = value(runtime, input);
+    set(*runtime->js, object(runtime, id), propertyName(runtime, name, length),
+        v);
   });
 }
-
-int32_t call(FlaxRuntime* runtime,
-             FlaxValueId id,
-             FlaxValueId thisValue,
-             const FlaxValueId* arguments,
-             size_t count,
-             FlaxValueId* output,
+int32_t call(FlaxRuntime* runtime, FlaxValueId id, FlaxValueId thisValue,
+             const FlaxValueId* arguments, size_t count, FlaxValueId* output,
              FlaxError* error) {
   return enter(runtime, error, [&] {
-    auto obj = object(runtime, id);
-    if (!obj.isFunction(*runtime->js))
-      throw BridgeError(FLAX_ARGUMENT_ERROR, "Expected a function");
-    std::vector<fbjsi::Value> args;
+    auto& js = *runtime->js;
+    auto function = asFunction(js, object(runtime, id));
+    if (count && !arguments)
+      throw BridgeError(FLAX_ARGUMENT_ERROR, "Null call arguments");
+    std::vector<V8Value> args;
     args.reserve(count);
     for (size_t i = 0; i < count; ++i)
-      args.emplace_back(*runtime->js, value(runtime, arguments[i]));
-    auto receiver = thisValue
-                        ? fbjsi::Value(*runtime->js, value(runtime, thisValue))
-                        : fbjsi::Value::undefined();
-    auto function = obj.getFunction(*runtime->js);
-    // Runtime::call supports an arbitrary JS receiver, including primitives.
-    *output = keep(runtime, runtime->js->call(function, receiver, args.data(),
-                                              args.size()));
+      args.push_back(value(runtime, arguments[i]));
+    V8Value receiver = thisValue ? value(runtime, thisValue)
+                                 : V8Value(v8::Undefined(js.isolate));
+    *output =
+        keep(runtime, call(js, function, receiver, args.data(), args.size()));
   });
 }
 
-int32_t strictEquals(FlaxRuntime* runtime,
-                     FlaxValueId left,
-                     FlaxValueId right,
-                     int32_t* output,
-                     FlaxError* error) {
+int32_t strictEquals(FlaxRuntime* runtime, FlaxValueId left, FlaxValueId right,
+                     int32_t* output, FlaxError* error) {
   return enter(runtime, error, [&] {
-    *output = fbjsi::Value::strictEquals(*runtime->js, value(runtime, left),
-                                         value(runtime, right));
+    *output = value(runtime, left)->StrictEquals(value(runtime, right));
   });
 }
 
@@ -662,14 +608,12 @@ struct CallbackValues {
   FlaxValueId result = 0;
   FlaxError error{};
   ~CallbackValues() {
-    for (auto id : ids)
-      runtime->values.erase(id);
-    if (result)
-      runtime->values.erase(result);
+    for (auto id : ids) runtime->values.erase(id);
+    if (result) runtime->values.erase(result);
     clearError(&error);
   }
-  FlaxValueId add(const fbjsi::Value& v) {
-    const auto id = keep(runtime, fbjsi::Value(*runtime->js, v));
+  FlaxValueId add(V8Value v) {
+    const auto id = keep(runtime, v);
     try {
       ids.push_back(id);
     } catch (...) {
@@ -680,63 +624,49 @@ struct CallbackValues {
   }
 };
 
-int32_t registerHostPeer(FlaxRuntime* runtime,
-                         const uint16_t* name,
-                         size_t length,
-                         FlaxHostCallback callback,
-                         void* context,
-                         Dart_Handle target,
-                         FlaxError* error) {
+int32_t registerHostPeer(FlaxRuntime* runtime, const uint16_t* name,
+                         size_t length, FlaxHostCallback callback,
+                         void* context, Dart_Handle target, FlaxError* error) {
   return enter(runtime, error, [&] {
-    if (!callback)
-      throw BridgeError(FLAX_ARGUMENT_ERROR, "Null host callback");
+    if (!callback) throw BridgeError(FLAX_ARGUMENT_ERROR, "Null host callback");
+    auto& js = *runtime->js;
     auto prop = propertyName(runtime, name, length);
-    auto function = fbjsi::Function::createFromHostFunction(
-        *runtime->js, prop, 0,
-        [runtime, callback, context](
-            fbjsi::Runtime& js, const fbjsi::Value& receiver,
-            const fbjsi::Value* arguments, size_t count) {
+    auto function = flax::hostFunction(
+        js, flax::utf8(js, prop), 0,
+        [runtime, callback, context](const V8Info& info) -> V8Value {
+          auto& js = *runtime->js;
           if (runtime->owner && runtime->owner != Dart_CurrentIsolate())
-            throw fbjsi::JSError(js, "Dart callbacks require the UI thread");
+            flax::throwError(js, "Dart callbacks require the UI thread");
           CallbackValues frame{runtime};
+          const size_t count = info.Length();
           frame.ids.reserve(count + 1);
-          const auto thisId = frame.add(receiver);
-          for (size_t i = 0; i < count; ++i)
-            frame.add(arguments[i]);
-          const auto status =
-              callback(context, runtime, thisId, frame.ids.data() + 1, count,
-                       &frame.result, &frame.error);
+          auto thisId = frame.add(info.This());
+          for (size_t i = 0; i < count; ++i) frame.add(info[i]);
+          auto status = callback(context, runtime, thisId, frame.ids.data() + 1,
+                                 count, &frame.result, &frame.error);
           if (status != FLAX_OK) {
             auto message =
                 text(frame.error.message, frame.error.message_length);
             auto stack = text(frame.error.stack, frame.error.stack_length);
-            if (!stack.empty())
-              message += "\nDart host stack:\n" + stack;
-            throw fbjsi::JSError(
+            if (!stack.empty()) message += "\nDart host stack:\n" + stack;
+            flax::throwError(
                 js, message.empty() ? "Dart host callback failed" : message);
           }
-          return fbjsi::Value(js, value(runtime, frame.result));
+          return value(runtime, frame.result);
         });
-    if (target) {
-      flax::bindDartPeer(*runtime->js, function, target, nullptr, false);
-    }
-    runtime->js->global().setProperty(*runtime->js, prop, std::move(function));
+    if (target) flax::bindDartPeer(js, function, target, nullptr, false);
+    set(js, js.getContextLocal()->Global(), prop, function);
   });
 }
 
-int32_t registerHost(FlaxRuntime* runtime,
-                     const uint16_t* name,
-                     size_t length,
-                     FlaxHostCallback callback,
-                     void* context,
+int32_t registerHost(FlaxRuntime* runtime, const uint16_t* name, size_t length,
+                     FlaxHostCallback callback, void* context,
                      FlaxError* error) {
   return registerHostPeer(runtime, name, length, callback, context, nullptr,
                           error);
 }
 
-int32_t drainMicrotasks(FlaxRuntime* runtime,
-                        int32_t hint,
-                        int32_t* complete,
+int32_t drainMicrotasks(FlaxRuntime* runtime, int32_t hint, int32_t* complete,
                         FlaxError* error) {
   return enter(runtime, error, [&] {
     if (hint < -1)
@@ -744,100 +674,91 @@ int32_t drainMicrotasks(FlaxRuntime* runtime,
     if (runtime->depth > 1)
       throw BridgeError(FLAX_STATE_ERROR,
                         "Cannot drain microtasks during a callback");
-    *complete = runtime->js->drainMicrotasks(hint);
+    runtime->js->microtasks->PerformCheckpoint(runtime->js->isolate);
+    *complete = 1;
   });
 }
 
-fbjsi::ArrayBuffer allocateBytes(FlaxRuntime* runtime, size_t length) {
+v8::Local<v8::ArrayBuffer> allocateBytes(FlaxRuntime* runtime, size_t length) {
   if (length > 9007199254740991ULL)
     throw BridgeError(FLAX_ARGUMENT_ERROR,
                       "Byte length exceeds JS integer precision");
   auto& js = *runtime->js;
-  // Engine-owned storage can transfer even when JS properties are frozen.
-  auto buffer = runtime->arrayBufferConstructor
-                    ->callAsConstructor(js, static_cast<double>(length))
-                    .getObject(js)
-                    .getArrayBuffer(js);
-  if (buffer.size(js) != length)
+  V8Value argument = v8::Number::New(js.isolate, static_cast<double>(length));
+  auto buffer = flax::asBuffer(
+      js, local(runtime->arrayBufferConstructor.Get(js.isolate)
+                    ->NewInstance(js.getContextLocal(), 1, &argument)));
+  if (buffer->ByteLength() != length)
     throw BridgeError(FLAX_STATE_ERROR, "ArrayBuffer allocation size mismatch");
   return buffer;
 }
-
-int32_t makeBytes(FlaxRuntime* runtime,
-                  const uint8_t* data,
-                  size_t length,
-                  FlaxValueId* output,
-                  FlaxError* error) {
+int32_t makeBytes(FlaxRuntime* runtime, const uint8_t* data, size_t length,
+                  FlaxValueId* output, FlaxError* error) {
   return enter(runtime, error, [&] {
     if (!data && length)
       throw BridgeError(FLAX_ARGUMENT_ERROR, "Null byte buffer");
-    auto& js = *runtime->js;
     auto buffer = allocateBytes(runtime, length);
-    if (length)
-      std::memcpy(buffer.data(js), data, length);
-    *output = keep(runtime, std::move(buffer));
+    if (length) std::memcpy(buffer->Data(), data, length);
+    *output = keep(runtime, buffer);
   });
 }
-
-int32_t readBytes(FlaxRuntime* runtime,
-                  FlaxValueId id,
-                  uint8_t** output,
-                  size_t* length,
-                  FlaxError* error) {
+int32_t readBytes(FlaxRuntime* runtime, FlaxValueId id, uint8_t** output,
+                  size_t* length, FlaxError* error) {
   return enter(runtime, error, [&] {
     *output = nullptr;
     *length = 0;
     auto& js = *runtime->js;
-    auto range = runtime->byteView->call(js, value(runtime, id))
-                     .getObject(js)
-                     .getArray(js);
-    auto bufferObject = range.getValueAtIndex(js, 0).getObject(js);
-    if (!bufferObject.isArrayBuffer(js))
+    V8Value argument = value(runtime, id);
+    auto range = asArray(js, call(js, runtime->byteView.Get(js.isolate),
+                                  v8::Undefined(js.isolate), &argument, 1));
+    auto bufferValue = get(js, range, 0);
+    if (!bufferValue->IsArrayBuffer())
       throw BridgeError(FLAX_ARGUMENT_ERROR,
                         "Expected an unshared ArrayBuffer");
-    auto buffer = bufferObject.getArrayBuffer(js);
-    if (buffer.detached(js))
+    auto buffer = bufferValue.As<v8::ArrayBuffer>();
+    if (buffer->WasDetached())
       throw BridgeError(FLAX_ARGUMENT_ERROR, "Detached ArrayBuffer");
-    const auto offset =
-        static_cast<size_t>(range.getValueAtIndex(js, 1).getNumber());
-    const auto count =
-        static_cast<size_t>(range.getValueAtIndex(js, 2).getNumber());
-    if (offset > buffer.size(js) || count > buffer.size(js) - offset)
+    auto offset =
+        static_cast<size_t>(get(js, range, 1).As<v8::Number>()->Value());
+    auto count =
+        static_cast<size_t>(get(js, range, 2).As<v8::Number>()->Value());
+    if (offset > buffer->ByteLength() || count > buffer->ByteLength() - offset)
       throw BridgeError(FLAX_ARGUMENT_ERROR, "Byte view is out of bounds");
     if (count) {
-      *output = copyBytes(buffer.data(js) + offset, count);
-      if (!*output)
-        throw std::bad_alloc();
+      *output =
+          copyBytes(static_cast<uint8_t*>(buffer->Data()) + offset, count);
+      if (!*output) throw std::bad_alloc();
     }
     *length = count;
   });
 }
 
-fbjsi::Value bindingArgument(FlaxRuntime* runtime,
-                             const FlaxBindingArgument& input) {
+V8Value bindingArgument(FlaxRuntime* runtime,
+                        const FlaxBindingArgument& input) {
   auto& js = *runtime->js;
   switch (input.kind) {
     case FLAX_UNDEFINED:
-      return fbjsi::Value::undefined();
+      return v8::Undefined(js.isolate);
     case FLAX_NULL:
-      return fbjsi::Value::null();
+      return v8::Null(js.isolate);
     case FLAX_BOOLEAN:
       if (input.number != 0 && input.number != 1)
         throw BridgeError(FLAX_ARGUMENT_ERROR, "Invalid boolean argument");
-      return fbjsi::Value(input.number != 0);
+      return v8::Boolean::New(js.isolate, input.number != 0);
     case FLAX_NUMBER:
-      return fbjsi::Value(input.number);
+      return v8::Number::New(js.isolate, input.number);
     case FLAX_STRING:
-      return fbjsi::String::createFromUtf16(js, utf16(input.text, input.length),
-                                            input.length);
-    case FLAX_BIGINT:
-      return runtime->bigIntConstructor->call(
-          js, fbjsi::String::createFromUtf16(
-                  js, utf16(input.text, input.length), input.length));
+      return str16(js, utf16(input.text, input.length), input.length);
+    case FLAX_BIGINT: {
+      V8Value argument =
+          str16(js, utf16(input.text, input.length), input.length);
+      return call(js, runtime->bigIntConstructor.Get(js.isolate),
+                  v8::Undefined(js.isolate), &argument, 1);
+    }
     case FLAX_OBJECT:
     case FLAX_FUNCTION: {
       auto target = object(runtime, input.id);
-      if (input.kind == FLAX_FUNCTION && !target.isFunction(js))
+      if (input.kind == FLAX_FUNCTION && !target->IsFunction())
         throw BridgeError(FLAX_ARGUMENT_ERROR, "Expected a function argument");
       return target;
     }
@@ -845,169 +766,149 @@ fbjsi::Value bindingArgument(FlaxRuntime* runtime,
       throw BridgeError(FLAX_ARGUMENT_ERROR, "Invalid binding argument");
   }
 }
-
-std::vector<fbjsi::Value> bindingArguments(FlaxRuntime* runtime,
-                                           const FlaxBindingArgument* input,
-                                           size_t count) {
+std::vector<V8Value> bindingArguments(FlaxRuntime* runtime,
+                                      const FlaxBindingArgument* input,
+                                      size_t count) {
   if (count && !input)
     throw BridgeError(FLAX_ARGUMENT_ERROR, "Null binding arguments");
-  std::vector<fbjsi::Value> result;
+  std::vector<V8Value> result;
   result.reserve(count);
   for (size_t i = 0; i < count; ++i)
-    result.emplace_back(bindingArgument(runtime, input[i]));
+    result.push_back(bindingArgument(runtime, input[i]));
   return result;
 }
 
-int32_t registerMembers(FlaxRuntime* runtime,
-                        FlaxValueId layout,
-                        uint64_t* first,
-                        FlaxError* error) {
+int32_t registerMembers(FlaxRuntime* runtime, FlaxValueId layout,
+                        uint64_t* first, FlaxError* error) {
   return enter(runtime, error, [&] {
-    if (!first)
-      throw BridgeError(FLAX_ARGUMENT_ERROR, "Null member output");
+    if (!first) throw BridgeError(FLAX_ARGUMENT_ERROR, "Null member output");
     auto& js = *runtime->js;
     auto input = object(runtime, layout);
-    if (!input.isArray(js))
+    if (!input->IsArray())
       throw BridgeError(FLAX_ARGUMENT_ERROR, "Expected a member layout array");
-    auto entries = input.getArray(js);
+    auto entries = input.As<v8::Array>();
     std::vector<std::unique_ptr<ProxyMember>> prepared;
-    for (size_t i = 0; i < entries.size(js); ++i) {
-      auto row = entries.getValueAtIndex(js, i);
-      if (!row.isObject() || !row.getObject(js).isArray(js))
+    for (size_t i = 0; i < entries->Length(); ++i) {
+      auto row = get(js, entries, i);
+      if (!row->IsArray())
         throw BridgeError(FLAX_ARGUMENT_ERROR, "Expected a member array");
-      auto entry = row.getObject(js).getArray(js);
-      if (entry.size(js) != 6)
+      auto entry = row.As<v8::Array>();
+      if (entry->Length() != 6)
         throw BridgeError(FLAX_ARGUMENT_ERROR, "Invalid member definition");
-      auto nameValue = entry.getValueAtIndex(js, 0);
-      auto kindValue = entry.getValueAtIndex(js, 1);
-      auto minimumValue = entry.getValueAtIndex(js, 2);
-      auto maximumValue = entry.getValueAtIndex(js, 3);
-      auto base = entry.getValueAtIndex(js, 4);
-      auto fallbackValue = entry.getValueAtIndex(js, 5);
-      if (!nameValue.isString() || !kindValue.isNumber() ||
-          !minimumValue.isNumber() || !maximumValue.isNumber() ||
-          !fallbackValue.isBool())
+      auto nameValue = get(js, entry, 0);
+      auto kindValue = get(js, entry, 1);
+      auto minimumValue = get(js, entry, 2);
+      auto maximumValue = get(js, entry, 3);
+      auto base = get(js, entry, 4);
+      auto fallbackValue = get(js, entry, 5);
+      if (!nameValue->IsString() || !kindValue->IsNumber() ||
+          !minimumValue->IsNumber() || !maximumValue->IsNumber() ||
+          !fallbackValue->IsBoolean())
         throw BridgeError(FLAX_ARGUMENT_ERROR,
                           "Invalid member definition types");
-      auto name = nameValue.getString(js).utf8(js);
-      auto kind = kindValue.getNumber();
-      auto minimum = minimumValue.getNumber();
-      auto maximum = maximumValue.getNumber();
-      auto fallback = fallbackValue.getBool();
+      auto name = flax::utf8(js, nameValue);
+      auto kind = kindValue.As<v8::Number>()->Value();
+      auto minimum = minimumValue.As<v8::Number>()->Value();
+      auto maximum = maximumValue.As<v8::Number>()->Value();
+      auto fallback = fallbackValue.As<v8::Boolean>()->Value();
       if (name.empty() || !std::isfinite(kind) || kind < 0 || kind > 2 ||
           kind != std::floor(kind) || !std::isfinite(minimum) || minimum < 0 ||
           minimum != std::floor(minimum) || !std::isfinite(maximum) ||
           maximum != std::floor(maximum) || maximum < minimum ||
           maximum > UINT32_MAX || (kind == 1 && maximum != 0) ||
           (kind == 2 && (minimum != 1 || maximum != 1)) ||
-          (!base.isUndefined() && (!fallback || !base.isObject() ||
-                                   !base.getObject(js).isFunction(js))))
+          (!base->IsUndefined() &&
+           (!fallback || !base->IsObject() || !base->IsFunction())))
         throw BridgeError(FLAX_ARGUMENT_ERROR, "Invalid member definition");
-      prepared.push_back(std::make_unique<ProxyMember>(ProxyMember{
-          fbjsi::String::createFromUtf8(js, name),
-          fbjsi::PropNameID::forUtf8(js, name), uint32_t(kind), size_t(minimum),
-          size_t(maximum), std::move(base), fallback}));
+      auto member = std::make_unique<ProxyMember>();
+      member->name.Reset(js.isolate, str(js, name));
+      member->kind = uint32_t(kind);
+      member->minimum = size_t(minimum);
+      member->maximum = size_t(maximum);
+      member->base.Reset(js.isolate, base);
+      member->fallback = fallback;
+      prepared.push_back(std::move(member));
     }
+
     *first = runtime->members.size();
-    for (auto& entry : prepared)
-      runtime->members.push_back(std::move(entry));
+    for (auto& entry : prepared) runtime->members.push_back(std::move(entry));
   });
 }
 
-int32_t invokeMember(FlaxRuntime* runtime,
-                     FlaxValueId receiver,
-                     uint64_t slot,
-                     const FlaxBindingArgument* arguments,
-                     size_t count,
-                     int32_t* handled,
-                     FlaxValueId* output,
-                     FlaxError* error) {
+int32_t invokeMember(FlaxRuntime* runtime, FlaxValueId receiver, uint64_t slot,
+                     const FlaxBindingArgument* arguments, size_t count,
+                     int32_t* handled, FlaxValueId* output, FlaxError* error) {
   return enter(runtime, error, [&] {
     if (!handled || !output || slot >= runtime->members.size())
       throw BridgeError(FLAX_ARGUMENT_ERROR, "Invalid member slot or output");
     *handled = 0;
     *output = 0;
     auto& js = *runtime->js;
-    // Stable across getter reentry that grows the member table.
     auto* member = runtime->members[slot].get();
     if (count < member->minimum || count > member->maximum)
       throw BridgeError(FLAX_ARGUMENT_ERROR, "Invalid member argument count");
-    // Arguments must be rooted before member lookup can call business JS.
     auto args = bindingArguments(runtime, arguments, count);
     auto target = object(runtime, receiver);
-    auto function = runtime->memberLookup->call(
-        js, target, member->name, static_cast<double>(member->kind));
-    bool missing = member->kind == 0
-                       ? function.isUndefined()
-                       : function.isNumber() && function.getNumber() == -1;
+    V8Value lookup[]{target, member->name.Get(js.isolate),
+                     v8::Number::New(js.isolate, member->kind)};
+    auto function = call(js, runtime->memberLookup.Get(js.isolate),
+                         v8::Undefined(js.isolate), lookup, 3);
+    auto base = member->base.Get(js.isolate);
+    bool missing =
+        member->kind == 0
+            ? function->IsUndefined()
+            : function->IsNumber() && function.As<v8::Number>()->Value() == -1;
     if (member->fallback &&
-        (missing || (!member->base.isUndefined() &&
-                     fbjsi::Value::strictEquals(js, function, member->base))))
+        (missing || (!base->IsUndefined() && function->StrictEquals(base))))
       return;
-    bool data = member->kind != 0 && function.isNumber() && !missing;
-    if (!data &&
-        (!function.isObject() || !function.getObject(js).isFunction(js)))
+    bool data = member->kind != 0 && function->IsNumber() && !missing;
+    if (!data && !function->IsFunction())
       throw BridgeError(FLAX_ARGUMENT_ERROR, "Missing proxy member");
-    if (data && member->kind == 2 && function.getNumber() != 1)
+    if (data && member->kind == 2 && function.As<v8::Number>()->Value() != 1)
       throw BridgeError(FLAX_ARGUMENT_ERROR, "Readonly proxy property");
-    auto result = fbjsi::Value::undefined();
+    V8Value result = v8::Undefined(js.isolate);
     if (data) {
       if (member->kind == 1)
-        result = target.getProperty(js, member->key);
+        result = get(js, target, member->name.Get(js.isolate));
       else
-        target.setProperty(js, member->key, args[0]);
-    } else {
-      auto fn = function.getObject(js).getFunction(js);
-      result = js.call(fn, fbjsi::Value(js, target), args.data(), args.size());
+        set(js, target, member->name.Get(js.isolate), args[0]);
+    } else
+      result = call(js, function.As<v8::Function>(), target, args.data(),
+                    args.size());
+    if (member->kind == 2 && result->IsObject()) {
+      auto then = get(js, result.As<v8::Object>(), "then");
+      if (then->IsFunction())
+        flax::throwError(js, "Proxy property must be synchronous");
     }
-    // Getter values use typed Dart conversion; setter execution stays
-    // synchronous.
-    if (member->kind == 2 && result.isObject()) {
-      auto then = result.getObject(js).getProperty(js, "then");
-      if (then.isObject() && then.getObject(js).isFunction(js))
-        throw fbjsi::JSError(js, "Proxy property must be synchronous");
-    }
-    *output = keep(runtime, std::move(result));
+    *output = keep(runtime, result);
     *handled = 1;
   });
 }
-
-fbjsi::Value callValue(FlaxRuntime* runtime,
-                       FlaxValueId id,
-                       const FlaxBindingArgument* receiver,
-                       const FlaxBindingArgument* arguments,
-                       size_t count) {
-  if (!receiver)
-    throw BridgeError(FLAX_ARGUMENT_ERROR, "Null call receiver");
+V8Value callValue(FlaxRuntime* runtime, FlaxValueId id,
+                  const FlaxBindingArgument* receiver,
+                  const FlaxBindingArgument* arguments, size_t count) {
+  if (!receiver) throw BridgeError(FLAX_ARGUMENT_ERROR, "Null call receiver");
   auto& js = *runtime->js;
-  auto fn = object(runtime, id).getFunction(js);
+  auto function = asFunction(js, object(runtime, id));
   auto args = bindingArguments(runtime, arguments, count);
-  auto target = bindingArgument(runtime, *receiver);
-  return js.call(fn, target, args.data(), args.size());
+  return call(js, function, bindingArgument(runtime, *receiver), args.data(),
+              args.size());
 }
 
-int32_t bindingCall(FlaxRuntime* runtime,
-                    FlaxValueId id,
+int32_t bindingCall(FlaxRuntime* runtime, FlaxValueId id,
                     const FlaxBindingArgument* receiver,
-                    const FlaxBindingArgument* arguments,
-                    size_t count,
-                    FlaxValueId* output,
-                    FlaxError* error) {
+                    const FlaxBindingArgument* arguments, size_t count,
+                    FlaxValueId* output, FlaxError* error) {
   return enter(runtime, error, [&] {
-    if (!output)
-      throw BridgeError(FLAX_ARGUMENT_ERROR, "Null call output");
+    if (!output) throw BridgeError(FLAX_ARGUMENT_ERROR, "Null call output");
     *output = keep(runtime, callValue(runtime, id, receiver, arguments, count));
   });
 }
 
-int32_t callResult(FlaxRuntime* runtime,
-                   FlaxValueId id,
+int32_t callResult(FlaxRuntime* runtime, FlaxValueId id,
                    const FlaxBindingArgument* receiver,
-                   const FlaxBindingArgument* arguments,
-                   size_t count,
-                   FlaxValueId* output,
-                   FlaxValueInfo* info,
-                   FlaxError* error) {
+                   const FlaxBindingArgument* arguments, size_t count,
+                   FlaxValueId* output, FlaxValueInfo* info, FlaxError* error) {
   return enter(runtime, error, [&] {
     if (!output || !info)
       throw BridgeError(FLAX_ARGUMENT_ERROR, "Null call result");
@@ -1021,7 +922,7 @@ int32_t callResult(FlaxRuntime* runtime,
 // Only Dart-backed stores need this index: re-importing them must return a
 // Dart heap view, since external typed data cannot point into the Dart heap.
 struct PinnedBytes {
-  std::weak_ptr<fbjsi::MutableBuffer> storage;
+  std::weak_ptr<v8::BackingStore> storage;
   void* token;
   Dart_Isolate owner;
 };
@@ -1032,9 +933,7 @@ void checkDart(Dart_Handle result) {
     throw BridgeError(FLAX_ARGUMENT_ERROR, Dart_GetError(result));
 }
 
-int32_t copyBuffer(FlaxRuntime* runtime,
-                   Dart_Handle bytes,
-                   FlaxValueId* output,
+int32_t copyBuffer(FlaxRuntime* runtime, Dart_Handle bytes, FlaxValueId* output,
                    FlaxError* error) {
   return enter(runtime, error, [&] {
     if (!output)
@@ -1044,7 +943,7 @@ int32_t copyBuffer(FlaxRuntime* runtime,
     intptr_t length = 0;
     checkDart(Dart_ListLength(bytes, &length));
     auto buffer = allocateBytes(runtime, length);
-    auto* destination = buffer.data(*runtime->js);
+    auto* destination = static_cast<uint8_t*>(buffer->Data());
     Dart_TypedData_Type type;
     void* data = nullptr;
     intptr_t acquiredLength = 0;
@@ -1053,8 +952,7 @@ int32_t copyBuffer(FlaxRuntime* runtime,
         type == Dart_TypedData_kUint8 && acquiredLength == length;
     // No JS or allocating Dart calls while the borrowed Dart address is
     // acquired.
-    if (compatible && length)
-      std::memcpy(destination, data, length);
+    if (compatible && length) std::memcpy(destination, data, length);
     checkDart(Dart_TypedDataReleaseData(bytes));
     if (!compatible)
       throw BridgeError(FLAX_STATE_ERROR,
@@ -1063,7 +961,7 @@ int32_t copyBuffer(FlaxRuntime* runtime,
   });
 }
 
-class DartBuffer final : public fbjsi::MutableBuffer {
+class DartBuffer final {
  public:
   explicit DartBuffer(const Dart_FlaxBuffer& buffer)
       : data_(static_cast<uint8_t*>(buffer.data)),
@@ -1073,7 +971,7 @@ class DartBuffer final : public fbjsi::MutableBuffer {
         runner_(flutter::UIDartState::Current()
                     ->GetTaskRunners()
                     .GetUITaskRunner()) {}
-  ~DartBuffer() override {
+  ~DartBuffer() {
     // V8 may release backing stores on a GC thread. Dart roots belong to UI.
     auto token = std::shared_ptr<void>(token_, Dart_FlaxReleaseBuffer);
     runner_->PostTask(
@@ -1091,8 +989,8 @@ class DartBuffer final : public fbjsi::MutableBuffer {
           }
         });
   }
-  size_t size() const override { return size_; }
-  uint8_t* data() override { return data_; }
+  size_t size() const { return size_; }
+  uint8_t* data() { return data_; }
 
  private:
   uint8_t* data_;
@@ -1102,11 +1000,8 @@ class DartBuffer final : public fbjsi::MutableBuffer {
   fml::RefPtr<fml::TaskRunner> runner_;
 };
 
-int32_t shareBuffer(FlaxRuntime* runtime,
-                    Dart_Handle bytes,
-                    uint32_t kind,
-                    FlaxValueId* output,
-                    FlaxError* error) {
+int32_t shareBuffer(FlaxRuntime* runtime, Dart_Handle bytes, uint32_t kind,
+                    FlaxValueId* output, FlaxError* error) {
   return enter(runtime, error, [&] {
     if (runtime->detached)
       throw BridgeError(FLAX_STATE_ERROR,
@@ -1120,25 +1015,33 @@ int32_t shareBuffer(FlaxRuntime* runtime,
     auto& saved = pinnedBytes[buffer.data];
     auto storage =
         saved.owner == runtime->owner ? saved.storage.lock() : nullptr;
-    if (storage && storage->size() != static_cast<size_t>(buffer.byte_length))
+    if (storage &&
+        storage->ByteLength() != static_cast<size_t>(buffer.byte_length))
       storage.reset();
     if (!storage) {
-      storage = std::make_shared<DartBuffer>(buffer);
+      auto owner = std::make_unique<DartBuffer>(buffer);
       pin.release();
+      storage = v8::ArrayBuffer::NewBackingStore(
+          owner->data(), owner->size(),
+          [](void*, size_t, void* data) {
+            delete static_cast<DartBuffer*>(data);
+          },
+          owner.get());
+      if (!storage) throw std::bad_alloc();
+      owner.release();
       saved = {storage, buffer.token, runtime->owner};
     }
     auto& js = *runtime->js;
-    fbjsi::ArrayBuffer arrayBuffer(js, storage);
-    *output = keep(runtime, runtime->bufferView->call(
-                                js, static_cast<double>(kind), arrayBuffer,
-                                static_cast<double>(buffer.offset),
-                                static_cast<double>(buffer.length)));
+    auto arrayBuffer = v8::ArrayBuffer::New(js.isolate, storage);
+    V8Value args[]{v8::Number::New(js.isolate, kind), arrayBuffer,
+                   v8::Number::New(js.isolate, buffer.offset),
+                   v8::Number::New(js.isolate, buffer.length)};
+    *output = keep(runtime, call(js, runtime->bufferView.Get(js.isolate),
+                                 v8::Undefined(js.isolate), args, 4));
   });
 }
 
-Dart_Handle readBuffer(FlaxRuntime* runtime,
-                       FlaxValueId id,
-                       uint32_t kind,
+Dart_Handle readBuffer(FlaxRuntime* runtime, FlaxValueId id, uint32_t kind,
                        FlaxError* error) {
   Dart_Handle result = Dart_Null();
   enter(runtime, error, [&] {
@@ -1146,20 +1049,23 @@ Dart_Handle readBuffer(FlaxRuntime* runtime,
       throw BridgeError(FLAX_STATE_ERROR,
                         "Workers cannot share buffers with Dart");
     flax::Uint8View view;
+    v8::TryCatch byteErrors(runtime->js->isolate);
     try {
       auto& js = *runtime->js;
-      auto bytes = runtime->bufferView->call(js, static_cast<double>(kind),
-                                             object(runtime, id));
-      view = flax::readUint8Array(js, bytes.getObject(js));
-    } catch (const fbjsi::JSError& exception) {
-      throw BridgeError(FLAX_ARGUMENT_ERROR, exception.getMessage().c_str());
+      V8Value args[]{v8::Number::New(js.isolate, kind), object(runtime, id)};
+      auto bytes = call(js, runtime->bufferView.Get(js.isolate),
+                        v8::Undefined(js.isolate), args, 2);
+      view = flax::readUint8Array(js, asObject(js, bytes));
+    } catch (const flax::V8PendingException&) {
+      throw BridgeError(FLAX_ARGUMENT_ERROR,
+                        flax::captureError(byteErrors).message.c_str());
     } catch (const std::invalid_argument& exception) {
       throw BridgeError(FLAX_ARGUMENT_ERROR, exception.what());
     }
-    auto found = pinnedBytes.find(view.storage->data());
+    auto found = pinnedBytes.find(static_cast<uint8_t*>(view.storage->Data()));
     if (found != pinnedBytes.end() && found->second.owner == runtime->owner) {
       if (auto saved = found->second.storage.lock();
-          saved && saved->size() == view.storage->size()) {
+          saved && saved->ByteLength() == view.storage->ByteLength()) {
         result = Dart_FlaxUint8ListView(found->second.token, view.offset,
                                         view.length);
         checkDart(result);
@@ -1167,12 +1073,12 @@ Dart_Handle readBuffer(FlaxRuntime* runtime,
       }
     }
     auto storage =
-        std::make_unique<std::shared_ptr<fbjsi::MutableBuffer>>(view.storage);
-    auto* data = view.storage->data();
+        std::make_unique<std::shared_ptr<v8::BackingStore>>(view.storage);
+    auto* data = static_cast<uint8_t*>(view.storage->Data());
     result = Dart_NewExternalTypedDataWithFinalizer(
         Dart_TypedData_kUint8, data ? data + view.offset : nullptr, view.length,
-        storage.get(), view.storage->size(), [](void*, void* peer) {
-          delete static_cast<std::shared_ptr<fbjsi::MutableBuffer>*>(peer);
+        storage.get(), view.storage->ByteLength(), [](void*, void* peer) {
+          delete static_cast<std::shared_ptr<v8::BackingStore>*>(peer);
         });
     checkDart(result);
     storage.release();
@@ -1180,8 +1086,7 @@ Dart_Handle readBuffer(FlaxRuntime* runtime,
   return result;
 }
 
-Dart_Handle instanceType(FlaxRuntime* runtime,
-                         Dart_Handle value,
+Dart_Handle instanceType(FlaxRuntime* runtime, Dart_Handle value,
                          FlaxError* error) {
   Dart_Handle result = Dart_Null();
   enter(runtime, error, [&] {
@@ -1191,8 +1096,7 @@ Dart_Handle instanceType(FlaxRuntime* runtime,
   return error && error->code != FLAX_OK ? Dart_Null() : result;
 }
 
-Dart_Handle typeParts(FlaxRuntime* runtime,
-                      Dart_Handle type,
+Dart_Handle typeParts(FlaxRuntime* runtime, Dart_Handle type,
                       FlaxError* error) {
   Dart_Handle result = Dart_Null();
   enter(runtime, error, [&] {
@@ -1202,8 +1106,7 @@ Dart_Handle typeParts(FlaxRuntime* runtime,
   return error && error->code != FLAX_OK ? Dart_Null() : result;
 }
 
-Dart_Handle nullableType(FlaxRuntime* runtime,
-                         Dart_Handle type,
+Dart_Handle nullableType(FlaxRuntime* runtime, Dart_Handle type,
                          FlaxError* error) {
   Dart_Handle result = Dart_Null();
   enter(runtime, error, [&] {
@@ -1213,10 +1116,8 @@ Dart_Handle nullableType(FlaxRuntime* runtime,
   return error && error->code != FLAX_OK ? Dart_Null() : result;
 }
 
-Dart_Handle instantiate(FlaxRuntime* runtime,
-                        Dart_Handle closure,
-                        Dart_Handle types,
-                        FlaxError* error) {
+Dart_Handle instantiate(FlaxRuntime* runtime, Dart_Handle closure,
+                        Dart_Handle types, FlaxError* error) {
   Dart_Handle result = Dart_Null();
   enter(runtime, error, [&] {
     result = Dart_FlaxInstantiate(closure, types);
@@ -1225,8 +1126,7 @@ Dart_Handle instantiate(FlaxRuntime* runtime,
   return error && error->code != FLAX_OK ? Dart_Null() : result;
 }
 
-Dart_Handle recordFields(FlaxRuntime* runtime,
-                         Dart_Handle value,
+Dart_Handle recordFields(FlaxRuntime* runtime, Dart_Handle value,
                          FlaxError* error) {
   Dart_Handle result = Dart_Null();
   enter(runtime, error, [&] {
@@ -1236,11 +1136,8 @@ Dart_Handle recordFields(FlaxRuntime* runtime,
   return error && error->code != FLAX_OK ? Dart_Null() : result;
 }
 
-Dart_Handle newRecord(FlaxRuntime* runtime,
-                      Dart_Handle type,
-                      Dart_Handle names,
-                      Dart_Handle fields,
-                      FlaxError* error) {
+Dart_Handle newRecord(FlaxRuntime* runtime, Dart_Handle type, Dart_Handle names,
+                      Dart_Handle fields, FlaxError* error) {
   Dart_Handle result = Dart_Null();
   enter(runtime, error, [&] {
     result = Dart_FlaxNewRecord(type, names, fields);
@@ -1271,38 +1168,37 @@ const FlaxApi api{
     drainMicrotasks,  makeBytes,       readBytes, std::free,    clearError,
     setError};
 
-int32_t bindValue(FlaxRuntime* runtime,
-                  FlaxValueId id,
-                  Dart_Handle origin,
+int32_t bindValue(FlaxRuntime* runtime, FlaxValueId id, Dart_Handle origin,
                   FlaxError* error) {
   return enter(runtime, error, [&] {
-    auto& saved = value(runtime, id);
-    if (!saved.isObject() || !origin || Dart_IsNull(origin) ||
+    auto found = runtime->values.find(id);
+    auto saved = value(runtime, id);
+    if (!saved->IsObject() || !origin || Dart_IsNull(origin) ||
         runtime->boundValues.count(id))
       throw BridgeError(FLAX_ARGUMENT_ERROR,
                         "Expected an unbound object ID and Dart owner");
-    auto object = std::move(saved).getObject(*runtime->js);
     auto bound = std::make_unique<BoundValue>();
     bound->runtime = runtime;
     bound->id = id;
+    bound->cell =
+        flax::bindDartPeer(*runtime->js, saved.As<v8::Object>(), nullptr,
+                           origin, true, BoundValue::collected, bound.get());
     try {
-      bound->cell =
-          flax::bindDartPeer(*runtime->js, object, nullptr, origin, true,
-                             BoundValue::collected, bound.get());
-      runtime->boundValues.emplace(id, bound.release());
-      saved = std::move(object);
+      runtime->boundValues.emplace(id, bound.get());
     } catch (...) {
-      saved = std::move(object);
+      flax::releaseDartPeer(*runtime->js, bound->cell);
+      bound.release();
       throw;
     }
+    // Only this retained handle becomes conditional. Independent retain calls
+    // remain strong roots and JointPeer traces the conditional object's edge.
+    found->second.SetWeak();
+    bound.release();
   });
 }
 
-int32_t bindPeer(FlaxRuntime* runtime,
-                 FlaxValueId id,
-                 Dart_Handle target,
-                 Dart_Handle origin,
-                 FlaxError* error) {
+int32_t bindPeer(FlaxRuntime* runtime, FlaxValueId id, Dart_Handle target,
+                 Dart_Handle origin, FlaxError* error) {
   return enter(runtime, error, [&] {
     if (!target || Dart_IsNull(target))
       throw BridgeError(FLAX_ARGUMENT_ERROR, "Expected a Dart peer");
@@ -1325,10 +1221,13 @@ const FlaxEngineGcApi gcApi{FLAX_ENGINE_GC_VERSION,
                             cellCount};
 }  // namespace
 
-namespace flax {
-const FlaxApi* runtimeApi() {
-  return &api;
+FlaxRuntime::~FlaxRuntime() {
+  cancelStartup(this);
+  clearRuntime(this);
 }
+
+namespace flax {
+const FlaxApi* runtimeApi() { return &api; }
 }  // namespace flax
 
 extern "C" __attribute__((visibility("default"))) const FlaxEngineGcApi*
@@ -1337,10 +1236,8 @@ flax_engine_get_gc_api(uint32_t version) {
 }
 
 extern "C" __attribute__((visibility("default"))) int32_t
-flax_engine_bind_owned_peer(FlaxRuntime* runtime,
-                            FlaxValueId id,
-                            Dart_Handle target,
-                            FlaxError* error) {
+flax_engine_bind_owned_peer(FlaxRuntime* runtime, FlaxValueId id,
+                            Dart_Handle target, FlaxError* error) {
   return enter(runtime, error, [&] {
     if (!target || Dart_IsNull(target) ||
         !flax::bindOwnedDartPeer(*runtime->js, object(runtime, id), target)) {
@@ -1350,8 +1247,7 @@ flax_engine_bind_owned_peer(FlaxRuntime* runtime,
 }
 
 extern "C" __attribute__((visibility("default"))) int32_t
-flax_engine_unlink_owned_peer(FlaxRuntime* runtime,
-                              FlaxValueId id,
+flax_engine_unlink_owned_peer(FlaxRuntime* runtime, FlaxValueId id,
                               FlaxError* error) {
   return enter(runtime, error, [&] {
     if (!flax::unlinkOwnedDartPeer(*runtime->js, object(runtime, id))) {
@@ -1370,20 +1266,16 @@ extern "C" void flax_engine_shutdown_current_isolate() {
   {
     std::lock_guard<std::mutex> lock(runtimesMutex);
     auto it = runtimes.find(Dart_CurrentIsolate());
-    if (it != runtimes.end())
-      live.assign(it->second.begin(), it->second.end());
+    if (it != runtimes.end()) live.assign(it->second.begin(), it->second.end());
   }
-  for (auto* runtime : live)
-    cancelStartup(runtime);
+  for (auto* runtime : live) cancelStartup(runtime);
 #if defined(FLAX_ENABLE_FFI)
-  for (auto* runtime : live)
-    flaxFfiExperimentShutdown(runtime);
+  for (auto* runtime : live) flaxFfiExperimentShutdown(runtime);
 #endif
   flax::shutdownJointHeap();
   for (auto* runtime : live) {
     FlaxError error{};
-    if (destroy(runtime, &error) != FLAX_OK)
-      std::abort();
+    if (destroy(runtime, &error) != FLAX_OK) std::abort();
   }
 }
 
@@ -1392,27 +1284,21 @@ extern "C" void flax_engine_notify_idle_current_isolate() {
 }
 
 namespace flax {
-void protectMappedArrayBuffer(facebook::jsi::Runtime&,
-                              const facebook::jsi::Object&);
-void detachMappedArrayBuffer(facebook::jsi::Runtime&,
-                             const facebook::jsi::Object&);
+void protectMappedArrayBuffer(flax::V8Session&, v8::Local<v8::Object>);
+void detachMappedArrayBuffer(flax::V8Session&, v8::Local<v8::Object>);
 }  // namespace flax
 
 #if defined(FLAX_ENABLE_FFI)
 #include "ffi/runtime.inc"
 #endif
 
-int32_t inspectArguments(FlaxRuntime* runtime,
-                         FlaxValueId receiver,
-                         const FlaxValueId* arguments,
-                         size_t count,
-                         FlaxValueInfo* infos,
-                         FlaxError* error) {
+int32_t inspectArguments(FlaxRuntime* runtime, FlaxValueId receiver,
+                         const FlaxValueId* arguments, size_t count,
+                         FlaxValueInfo* infos, FlaxError* error) {
   return enter(runtime, error, [&] {
     if (!infos || (count && !arguments))
       throw BridgeError(FLAX_ARGUMENT_ERROR, "Null host argument descriptions");
-    for (size_t i = 0; i <= count; ++i)
-      infos[i] = {};
+    for (size_t i = 0; i <= count; ++i) infos[i] = {};
     try {
       describeValue(runtime, value(runtime, receiver), infos);
       for (size_t i = 0; i < count; ++i)
@@ -1443,19 +1329,17 @@ const FlaxEngineExecutionApi* flax_get_engine_execution_api(uint32_t version) {
 }
 
 namespace {
-int32_t installModules(FlaxRuntime* runtime,
-                       FlaxValueId importer,
-                       FlaxValueId* controller,
-                       FlaxError* error) {
+int32_t installModules(FlaxRuntime* runtime, FlaxValueId importer,
+                       FlaxValueId* controller, FlaxError* error) {
   return enter(runtime, error, [&] {
     if (!controller)
       throw BridgeError(FLAX_ARGUMENT_ERROR, "Null module controller output");
     *controller = 0;
     auto callback = object(runtime, importer);
-    if (!callback.isFunction(*runtime->js))
+    if (!callback->IsFunction())
       throw BridgeError(FLAX_ARGUMENT_ERROR,
                         "Expected a module import function");
-    fbjsi::Object result(*runtime->js);
+    auto result = v8::Object::New(runtime->js->isolate);
     flax::installModuleController(*runtime->js, callback, result);
     runtime->preparedEntry.reset();
     runtime->preparedSource.clear();
@@ -1505,15 +1389,12 @@ int32_t createWorkerRuntime(FlaxRuntime** output, FlaxError* error) {
     *output = runtime.release();
   });
 }
-int32_t installWorkerBridge(FlaxRuntime* runtime,
-                            int64_t port,
+int32_t installWorkerBridge(FlaxRuntime* runtime, int64_t port,
                             FlaxError* error) {
   return enter(runtime, error,
                [&] { flax::installWorkerBridge(*runtime->js, port); });
 }
-int32_t attachWorker(FlaxRuntime* runtime,
-                     uint64_t channel,
-                     int64_t port,
+int32_t attachWorker(FlaxRuntime* runtime, uint64_t channel, int64_t port,
                      FlaxError* error) {
   return enter(runtime, error, [&] {
     if (!runtime->detached)
@@ -1544,8 +1425,7 @@ flax_engine_get_workers_api(uint32_t version) {
         std::lock_guard lock(runtimesMutex);
         for (auto& [owner, live] : runtimes)
           for (auto* runtime : live)
-            if (runtime->detached)
-              ++*detached;
+            if (runtime->detached) ++*detached;
       }};
   return version == api.version ? &api : nullptr;
 }

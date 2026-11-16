@@ -22,7 +22,7 @@ struct FlaxModuleRecord {
 };
 
 struct FlaxModules {
-  JsiRuntimeState* state;
+  V8Session* state;
   bool closed = false;
   v8::Global<v8::Function> importer;
   v8::Global<v8::Function> wasmInstance, wasmImports, wasmExports,
@@ -30,7 +30,7 @@ struct FlaxModules {
   v8::Global<v8::Value> lastFailure;
   std::unordered_map<std::string, std::shared_ptr<FlaxModuleRecord>> records;
 
-  FlaxModules(JsiRuntimeState* state, v8::Local<v8::Function> callback)
+  FlaxModules(V8Session* state, v8::Local<v8::Function> callback)
       : state(state), importer(state->isolate, callback) {
 #ifdef V8_ENABLE_WEBASSEMBLY
     auto context = state->getContextLocal();
@@ -86,7 +86,7 @@ struct FlaxModules {
     if (context->GetNumberOfEmbedderDataFields() <=
         v8rt::ContextEmbedderIndex::kRuntime)
       return nullptr;
-    auto* owner = static_cast<JsiRuntimeState*>(
+    auto* owner = static_cast<V8Session*>(
         context->GetAlignedPointerFromEmbedderData(
             v8rt::ContextEmbedderIndex::kRuntime,
             v8::kEmbedderDataTypeTagDefault));

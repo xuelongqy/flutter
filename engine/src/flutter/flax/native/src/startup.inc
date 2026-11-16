@@ -6,24 +6,24 @@ struct FlaxStartup {
   std::shared_ptr<flax::JointHeap> heap;
   std::vector<Source> sources;
   Source entry;
-  std::shared_ptr<const fbjsi::PreparedJavaScript> compiled;
+  std::shared_ptr<flax::PreparedScript> compiled;
   std::thread worker;
   std::atomic<bool> ready{false}, cancelled{false};
   bool fallback = false;
   std::string error;
 
-  void run(fbjsi::Runtime& js) noexcept {
+  void run(flax::V8Session& js) noexcept {
+    flax::V8Scope scope(&js);
     try {
       for (const auto& source : sources) {
-        if (cancelled)
-          break;
-        js.evaluateJavaScript(
-            std::make_shared<fbjsi::StringBuffer>(source.data), source.url);
+        if (cancelled) break;
+        flax::evaluate(js, source.data, source.url);
       }
       if (!cancelled) {
-        compiled = js.prepareJavaScript(
-            std::make_shared<fbjsi::StringBuffer>(entry.data), entry.url);
+        compiled = flax::prepare(js, entry.data, entry.url);
       }
+    } catch (const flax::V8PendingException&) {
+      error = scope.error().what();
     } catch (const std::exception& failure) {
       error = failure.what();
     } catch (...) {
@@ -39,13 +39,11 @@ void sharePreparedHeap() {
     std::lock_guard<std::mutex> lock(runtimesMutex);
     auto it = runtimes.find(Dart_CurrentIsolate());
     // Preparation starts only with a sole runtime in this UI isolate.
-    if (it == runtimes.end() || it->second.size() != 1)
-      return;
+    if (it == runtimes.end() || it->second.size() != 1) return;
     runtime = *it->second.begin();
   }
   auto job = runtime->startup;
-  if (!job || !job->worker.joinable())
-    return;
+  if (!job || !job->worker.joinable()) return;
   if (!job->ready.load(std::memory_order_acquire)) {
     job->fallback = !job->cancelled.load();
     job->cancelled = true;
@@ -57,8 +55,7 @@ void sharePreparedHeap() {
 
 void cancelStartup(FlaxRuntime* runtime) {
   auto job = runtime->startup;
-  if (!job)
-    return;
+  if (!job) return;
   job->cancelled = true;
   job->heap->CancelPreparation();
   if (job->worker.joinable()) {
@@ -68,11 +65,8 @@ void cancelStartup(FlaxRuntime* runtime) {
   runtime->startup.reset();
 }
 
-int32_t prepareStartup(FlaxRuntime* runtime,
-                       const FlaxSource* sources,
-                       size_t count,
-                       const FlaxSource* entry,
-                       int32_t* started,
+int32_t prepareStartup(FlaxRuntime* runtime, const FlaxSource* sources,
+                       size_t count, const FlaxSource* entry, int32_t* started,
                        FlaxError* error) {
   return enter(
       runtime, error,
@@ -90,15 +84,13 @@ int32_t prepareStartup(FlaxRuntime* runtime,
         // worker.
         {
           std::lock_guard<std::mutex> lock(runtimesMutex);
-          if (runtimes[runtime->owner].size() != 1)
-            return;
+          if (runtimes[runtime->owner].size() != 1) return;
         }
         if (!runtime->cold || !runtime->values.empty() ||
             runtime->preparedEntry)
           return;
 #if defined(FLAX_ENABLE_FFI)
-        if (flaxFfiExperimentInstalled(runtime))
-          return;
+        if (flaxFfiExperimentInstalled(runtime)) return;
 #endif
         auto job = std::make_shared<FlaxStartup>();
         auto copy = [](const FlaxSource& source) {
@@ -112,8 +104,7 @@ int32_t prepareStartup(FlaxRuntime* runtime,
           job->sources.push_back(copy(sources[i]));
         job->entry = copy(*entry);
         job->heap = flax::JointHeap::BeginPreparation();
-        if (!job->heap)
-          return;
+        if (!job->heap) return;
         runtime->cold = false;
         runtime->startup = job;
         try {
@@ -136,8 +127,7 @@ int32_t pollStartup(FlaxRuntime* runtime, int32_t* ready, FlaxError* error) {
           throw BridgeError(FLAX_STATE_ERROR, "No initialization in progress");
         auto job = runtime->startup;
         *ready = job->ready.load(std::memory_order_acquire);
-        if (!*ready)
-          return;
+        if (!*ready) return;
         if (job->worker.joinable()) {
           job->worker.join();
           job->heap->EndPreparation();

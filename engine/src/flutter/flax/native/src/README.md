@@ -1,11 +1,17 @@
 # Engine-owned Native Implementation
 
-`runtime.cpp` implements the experimental function table using JSI: synchronous entry,
+`runtime.cpp` implements the experimental function table directly with V8: synchronous entry,
 value IDs, object identity, conversion, host callbacks, exceptions, microtasks, and
 teardown. `joint_gc.cc` attaches conditional edges between actual Dart and JS
 objects using Dart weak handles and V8 CppHeap. One heap belongs to the Flutter
 UI isolate; each runtime owns an independent Context and microtask queue.
-`engine.h` declares the internal adapter factory and native Uint8Array view inspection.
+`engine.h` declares the concrete V8 session, direct value helpers and native Uint8Array view inspection.
+Temporary arguments and results remain Local values inside one owning V8 scope.
+Only retained ABI values, intrinsics, modules and callbacks use Global handles.
+Binding a value to a Dart facade weakens that exact retained handle; independent
+retains remain strong. Weak metadata callbacks reset their own handle and mark
+the record for owner cleanup. Outermost scope exit and Context teardown release
+the captured native state after the first GC callback has returned.
 `value_id.h` allocates opaque
 engine-namespaced IDs without reuse or wraparound.
 
@@ -18,7 +24,7 @@ ArrayBuffer, copies once and immediately releases it. It also accepts readonly s
 No JS or allocating Dart operation runs while that address is acquired. Copied JS byte
 ranges can be owned by external Dart data with `buffer_free` as its native finalizer;
 the allocator does not depend on runtime lifetime.
-`runtime.cpp` owns the common MutableBuffer leases: Dart storage is pinned through
+`runtime.cpp` owns concrete V8 BackingStore leases: Dart storage is pinned through
 `dart_flax_api.h`, and JS-origin storage stays live through Dart external-data finalizers.
 Unpinning runs on the owning UI thread and VM shutdown retires remaining roots.
 V8 retains BackingStore ownership across exported byte views and transfers.
@@ -27,11 +33,11 @@ must disable sandboxing; no implicit copy fallback is used for this binding cont
 macOS and Android select V8 JIT; iOS selects statically linked V8 jitless with uncaged
 CppGC. The simulator and device use matching collector flags.
 The runtime implementation is copied from Flax revision recorded in
-`../../source.lock.json`; JSI and V8 adapter licenses remain in their source
-directories. Applications load these operations from the maintained Flutter framework,
+`../../source.lock.json`; reused V8 infrastructure keeps its upstream license in
+`v8/LICENSE`. Applications load these operations from the maintained Flutter framework,
 without building or packaging another bridge library.
 
-Dedicated Workers use `engine_workers.h` and `v8-jsi/src/jsi_abi/workers.inc`.
+Dedicated Workers use `engine_workers.h` and `v8/workers.inc`.
 Their V8 Isolates have no joint Dart heap; explicit handles and host callbacks belong
 to the creating background Dart isolate. V8 Lockers allow that isolate to migrate
 between scheduler threads. Foreground tasks wake its native port and microtasks run
