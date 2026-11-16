@@ -14,15 +14,6 @@ test controls are guarded by FLAX_FFI_TESTING and excluded from normal engine bu
 Earlier prototype/JSI receipts remain historical evidence rather than acceptance of
 this implementation.
 
-`webgpu_commands.inc` installs the internal `__flaxFfiMemory.installWebGpuCommands`
-capability. It validates existing Dawn bindings and adds ordinary V8 callbacks for seven
-queue/render-pass commands. Resource metadata borrows handles with the existing weak
-native-state cleanup; JS peers/finalizers retain ownership. Session/library checks,
-callback errors and call retirement use the same FFI State. Closing WebGPU invalidates
-its shared command token before releasing resources. Unsupported arguments use the
-original JS implementation; BufferSource paths consistently use intrinsic storage,
-view ranges and element types rather than mutable JS properties.
-
 `ffi-script.inc` is generated from the matching `@flax/ffi` package for independent
 callback runtimes. In the Flax repository, run `node tool/ffi_bundle.mjs` with the
 package directory, a dependency directory containing its npm lockfile and installed

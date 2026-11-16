@@ -30,20 +30,46 @@ flax_ffi_dlopen_collect_pending(FlaxRuntime* runtime, FlaxError* error) {
 extern "C" __attribute__((visibility("default"))) int32_t
 flax_ffi_dlopen_collect_session_pending(FlaxError* error) {
   return protect(error, [&] {
+    const auto owner = Dart_CurrentIsolate();
     FlaxRuntime* runtime = nullptr;
+    std::unique_lock<std::recursive_mutex> runtimeLock;
     {
       std::lock_guard<std::mutex> lock(ffi_dlopen::statesMutex);
       for (const auto& [candidate, state] : ffi_dlopen::states) {
-        if (!candidate || candidate->owner != Dart_CurrentIsolate() ||
-            state->closed)
+        if (!candidate || candidate->owner != owner || state->closed)
           continue;
         if (runtime)
           throw BridgeError(FLAX_STATE_ERROR,
                             "Expected one active Session runtime");
         runtime = candidate;
       }
+      if (runtime)
+        runtimeLock = std::unique_lock(runtime->mutex, std::try_to_lock);
     }
-    if (!runtime || runtime->depth)
+#if defined(FLAX_ENABLE_METAL_INTEROP)
+    if (!runtime && owner) {
+      std::lock_guard<std::mutex> lock(runtimesMutex);
+      auto found = runtimes.find(owner);
+      if (found != runtimes.end()) {
+        for (auto* candidate : found->second) {
+          if (candidate->detached) continue;
+          std::unique_lock candidateLock(candidate->mutex, std::try_to_lock);
+          if (!candidateLock.owns_lock())
+            throw BridgeError(FLAX_STATE_ERROR,
+                              "Expected an idle Session runtime");
+          if (!candidate->js || candidate->disposing || !candidate->webgpu)
+            continue;
+          if (runtime)
+            throw BridgeError(FLAX_STATE_ERROR,
+                              "Expected one active Session runtime");
+          runtime = candidate;
+          runtimeLock = std::move(candidateLock);
+        }
+      }
+    }
+#endif
+    if (!runtime || !runtimeLock.owns_lock() || !runtime->js ||
+        runtime->depth || runtime->disposing || runtime->startup)
       throw BridgeError(FLAX_STATE_ERROR, "Expected an idle Session runtime");
     flaxFfiCollectJs(*runtime->js);
   });

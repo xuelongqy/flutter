@@ -52,6 +52,7 @@ struct V8Session {
     bool handled;
   };
   bool worker_rejection_tracking = false;
+  std::atomic<bool> worker_termination_requested{false};
   bool formattingError = false;
   std::vector<WorkerRejection> worker_rejections;
   v8::Local<v8::Context> getContextLocal() const {
@@ -154,6 +155,15 @@ Uint8View readUint8Array(V8Session&, v8::Local<v8::Object>);
 Uint8View readFfiBytes(V8Session&, v8::Local<v8::Object>);
 void protectMappedArrayBuffer(V8Session&, v8::Local<v8::Object>);
 void detachMappedArrayBuffer(V8Session&, v8::Local<v8::Object>);
+#if defined(FLAX_ENABLE_METAL_INTEROP)
+struct WebGpuProvider;
+std::shared_ptr<WebGpuProvider> loadWebGpu(V8Session&,
+                                         const std::string&,
+                                         bool detached);
+v8::Local<v8::Object> webGpuCapability(const std::shared_ptr<WebGpuProvider>&);
+void checkpointWebGpu(WebGpuProvider&);
+void closeWebGpu(WebGpuProvider&);
+#endif
 void installWorkerBridge(V8Session&, int64_t);
 void attachWorker(V8Session&, uint64_t, int64_t);
 void interruptWorker(uint64_t);

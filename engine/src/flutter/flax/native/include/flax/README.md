@@ -27,7 +27,7 @@ transferred BackingStores, while Dart native ports carry wakeups only.
 header is mirrored in Flax and generated into its Dart FFI bindings. CPU codecs require
 no Canvas 2D plugin; ui.Image/Picture operations remain on the owning UI isolate.
 
-`engine_webgpu.h` declares optional macOS interop profile 1 for mapped-buffer lifetime
-and Metal producer/consumer fences. It does not change the main ABI or Worker profile.
-`dawn_interop.h` is the internal Objective-C selector contract, compiled only under the
-maintained macOS interop define. Dawn itself remains a separately packaged native asset.
+`engine_webgpu.h` declares the optional macOS WebGPU capability installer and interop
+queries. The private `webgpu_native.h` ABI describes the versioned operation table
+supplied by the separately packaged Dawn asset. `dawn_interop.h` defines the
+Objective-C selectors for producer and consumer fences.

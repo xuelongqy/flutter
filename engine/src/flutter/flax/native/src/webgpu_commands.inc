@@ -32,23 +32,19 @@ struct NativeWebGpuPeer {
 };
 // Native BufferSource reads use V8 internal slots, not mutable JS properties.
 struct NativeWebGpuCommands {
-  FlaxRuntime* runtime;
   flax::V8Session& js;
-  std::shared_ptr<State> state;
-  std::array<std::shared_ptr<Binding>, kWebGpuCommandCount> bindings;
+  std::shared_ptr<WebGpuProvider> provider;
+  std::array<const Operation*, kWebGpuCommandCount> commands;
   std::array<v8::Global<v8::Function>, kWebGpuCommandCount> originals;
   v8::Global<v8::Private> mappedKey;
   v8::Global<v8::String> uint16Name, uint32Name;
   uint32_t index16, index32;
-  std::shared_ptr<Binding> beginBinding;
   v8::Global<v8::Function> beginResource;
   v8::Global<v8::Object> arrayPrototype, arrayIteratorPrototype;
   v8::Global<v8::Function> arrayValues, arrayNext;
   bool live = true;
-  NativeWebGpuCommands(FlaxRuntime* runtime,
-                       flax::V8Session& js,
-                       std::shared_ptr<State> state)
-      : runtime(runtime), js(js), state(std::move(state)) {
+  explicit NativeWebGpuCommands(const std::shared_ptr<WebGpuProvider>& provider)
+      : js(provider->js), provider(provider) {
     uint16Name.Reset(js.isolate, flax::str(js, "uint16"));
     uint32Name.Reset(js.isolate, flax::str(js, "uint32"));
     mappedKey.Reset(
@@ -59,7 +55,8 @@ struct NativeWebGpuCommands {
 std::shared_ptr<NativeWebGpuPeer> webGpuPeer(NativeWebGpuCommands& owner,
                                              flax::V8Value value,
                                              NativeWebGpuResourceKind kind) {
-  if (!owner.live || !value->IsObject() || value->IsProxy())
+  if (!owner.live || owner.provider->closed || !value->IsObject() ||
+      value->IsProxy())
     return {};
   auto peer = std::static_pointer_cast<NativeWebGpuPeer>(flax::getNativeState(
       owner.js, value.As<v8::Object>(), &nativeWebGpuPeerTag));
@@ -255,71 +252,65 @@ flax::V8Value invokeWebGpuCommand(NativeWebGpuCommands& owner,
   }
   if (!valid)
     return webGpuFallback(owner, command, args);
-  std::optional<Entry> entry;
-  if (owner.runtime)
-    entry.emplace(owner.runtime);
-  auto& state = *owner.state;
-  auto& binding = *owner.bindings[command];
-  checkOpen(owner.js, state, *binding.library);
-  auto savedError = std::move(state.callbackError);
-  state.callbackError.clear();
-  ++binding.library->active;
-  ++calls;
-  OwnerCall ownerCall(state);
-  state.cancelDeliveries();
+  const auto invoke = [&](std::initializer_list<Value> values) {
+    owner.commands[command]->invoke(values.begin());
+  };
+  void* target = receiver->handle;
   void* handle = resource ? resource->handle : nullptr;
   switch (command) {
     case kWebGpuWriteBuffer:
-      reinterpret_cast<void (*)(void*, void*, uint64_t, const void*, uint64_t)>(
-          binding.address)(receiver->handle, handle, a, bytes, b);
+      invoke({{.pointer = target},
+              {.pointer = handle},
+              {.u64 = a},
+              {.pointer = const_cast<void*>(bytes)},
+              {.u64 = b}});
       break;
     case kWebGpuSetPipeline:
-      reinterpret_cast<void (*)(void*, void*)>(binding.address)(
-          receiver->handle, handle);
+      invoke({{.pointer = target}, {.pointer = handle}});
       break;
     case kWebGpuSetBindGroup:
-      reinterpret_cast<void (*)(void*, uint32_t, void*, uint64_t,
-                                const uint32_t*)>(binding.address)(
-          receiver->handle, a, handle, 0, nullptr);
+      invoke({{.pointer = target},
+              {.u64 = a},
+              {.pointer = handle},
+              {.u64 = 0},
+              {.pointer = nullptr}});
       break;
     case kWebGpuSetVertexBuffer:
-      reinterpret_cast<void (*)(void*, uint32_t, void*, uint64_t, uint64_t)>(
-          binding.address)(receiver->handle, a, handle, b, c);
+      invoke({{.pointer = target},
+              {.u64 = a},
+              {.pointer = handle},
+              {.u64 = b},
+              {.u64 = c}});
       break;
     case kWebGpuSetIndexBuffer:
-      reinterpret_cast<void (*)(void*, void*, uint32_t, uint64_t, uint64_t)>(
-          binding.address)(receiver->handle, handle, a, b, c);
+      invoke({{.pointer = target},
+              {.pointer = handle},
+              {.u64 = a},
+              {.u64 = b},
+              {.u64 = c}});
       break;
     case kWebGpuDraw:
-      reinterpret_cast<void (*)(void*, uint32_t, uint32_t, uint32_t, uint32_t)>(
-          binding.address)(receiver->handle, a, b, c, d);
+      invoke({{.pointer = target},
+              {.u64 = a},
+              {.u64 = b},
+              {.u64 = c},
+              {.u64 = d}});
       break;
     case kWebGpuDrawIndexed:
-      reinterpret_cast<void (*)(void*, uint32_t, uint32_t, uint32_t, int32_t,
-                                uint32_t)>(binding.address)(
-          receiver->handle, a, b, c, signedBase, e);
+      invoke({{.pointer = target},
+              {.u64 = a},
+              {.u64 = b},
+              {.u64 = c},
+              {.i64 = signedBase},
+              {.u64 = e}});
       break;
     case kWebGpuCommandCount:
       break;
   }
-  {
-    std::lock_guard<std::mutex> lock(state.queueMutex);
-    if (state.callbackError.empty())
-      state.callbackError = std::move(state.foreignCallbackError);
-    state.foreignCallbackError.clear();
-  }
-  --binding.library->active;
-  auto callbackError = std::move(state.callbackError);
-  state.callbackError = std::move(savedError);
-  if (!callbackError.empty())
-    fail(owner.js, callbackError, "ERR_FFI_CALLBACK_FAILED");
-  if (!owner.runtime)
-    state.drain(owner.js);
   return v8::Undefined(owner.js.isolate);
 }
 
-// Private, one-API experiment. Preflight never performs normal input
-// Get/coercion.
+// Preflight inspects descriptors without invoking getters or coercion.
 bool beginOrdinary(flax::V8Value value) {
   if (!value->IsObject() || value->IsProxy() || value->IsFunction() ||
       value->IsArrayBufferView() || value->IsArrayBuffer() || value->IsDate() ||
@@ -331,14 +322,18 @@ bool beginOrdinary(flax::V8Value value) {
   return !o->IsApiWrapper() && !o->HasNamedLookupInterceptor() &&
          !o->HasIndexedLookupInterceptor() && o->InternalFieldCount() == 0;
 }
-bool beginOwn(flax::V8Session& js, v8::Local<v8::Object> o,
-              v8::Local<v8::Name> key, flax::V8Value& result) {
+bool beginOwn(flax::V8Session& js,
+              v8::Local<v8::Object> o,
+              v8::Local<v8::Name> key,
+              flax::V8Value& result) {
   // Native AccessorInfo can run its getter during descriptor materialization.
   // Reject every own ACCESSOR before retaining the original descriptor guard.
   const auto accessor =
       o->HasRealNamedCallbackProperty(js.getContextLocal(), key);
-  if (accessor.IsNothing()) throw flax::V8PendingException{};
-  if (accessor.FromJust()) return false;
+  if (accessor.IsNothing())
+    throw flax::V8PendingException{};
+  if (accessor.FromJust())
+    return false;
   v8::Local<v8::Value> descriptor;
   if (!o->GetOwnPropertyDescriptor(js.getContextLocal(), key)
            .ToLocal(&descriptor) ||
@@ -350,42 +345,55 @@ bool beginOwn(flax::V8Session& js, v8::Local<v8::Object> o,
     return false;
   return d->Get(js.getContextLocal(), flax::str(js, "value")).ToLocal(&result);
 }
-bool beginField(flax::V8Session& js, v8::Local<v8::Object> o, const char* key,
+bool beginField(flax::V8Session& js,
+                v8::Local<v8::Object> o,
+                const char* key,
                 flax::V8Value& result) {
   // Reject OWN accessors before GetRealNamedProperty, which alone can invoke
   // getters. Keep array/iterator Name-key checks in beginOwn unchanged.
   const auto context = js.getContextLocal();
   const auto name = flax::str(js, key);
   const auto own = o->HasRealNamedProperty(context, name);
-  if (own.IsNothing()) throw flax::V8PendingException{};
-  if (!own.FromJust()) return false;
+  if (own.IsNothing())
+    throw flax::V8PendingException{};
+  if (!own.FromJust())
+    return false;
   const auto accessor = o->HasRealNamedCallbackProperty(context, name);
-  if (accessor.IsNothing()) throw flax::V8PendingException{};
-  if (accessor.FromJust()) return false;
+  if (accessor.IsNothing())
+    throw flax::V8PendingException{};
+  if (accessor.FromJust())
+    return false;
   result = flax::local(o->GetRealNamedProperty(context, name));
   return true;
 }
 bool beginNoIterator(flax::V8Session& js, v8::Local<v8::Object> o) {
   auto symbol = v8::Symbol::GetIterator(js.isolate);
   for (unsigned n = 0; n < 16; ++n) {
-    if (!beginOrdinary(o)) return false;
+    if (!beginOrdinary(o))
+      return false;
     auto has = o->HasOwnProperty(js.getContextLocal(), symbol);
-    if (has.IsNothing()) return false;
+    if (has.IsNothing())
+      return false;
     if (has.FromJust()) {
       flax::V8Value value;
       return beginOwn(js, o, symbol, value) && value->IsNullOrUndefined();
     }
     auto proto = o->GetPrototype();
-    if (proto->IsNull()) return true;
-    if (!proto->IsObject()) return false;
+    if (proto->IsNull())
+      return true;
+    if (!proto->IsObject())
+      return false;
     o = proto.As<v8::Object>();
   }
   return false;
 }
-bool beginArray(NativeWebGpuCommands& owner, flax::V8Value value,
-                std::vector<flax::V8Value>& values, unsigned min,
+bool beginArray(NativeWebGpuCommands& owner,
+                flax::V8Value value,
+                std::vector<flax::V8Value>& values,
+                unsigned min,
                 unsigned max) {
-  if (!value->IsArray() || !beginOrdinary(value)) return false;
+  if (!value->IsArray() || !beginOrdinary(value))
+    return false;
   auto a = value.As<v8::Array>();
   auto& js = owner.js;
   if (a->Length() < min || a->Length() > max ||
@@ -408,23 +416,30 @@ bool beginArray(NativeWebGpuCommands& owner, flax::V8Value value,
   values.reserve(a->Length());
   for (uint32_t i = 0; i < a->Length(); ++i) {
     flax::V8Value item;
-    if (!beginOwn(js, a, flax::str(js, std::to_string(i)), item)) return false;
+    if (!beginOwn(js, a, flax::str(js, std::to_string(i)), item))
+      return false;
     values.push_back(item);
   }
   return true;
 }
-void beginPut(flax::V8Session& js, v8::Local<v8::Object> o, const char* key,
+void beginPut(flax::V8Session& js,
+              v8::Local<v8::Object> o,
+              const char* key,
               flax::V8Value v) {
   flax::check(
       o->CreateDataProperty(js.getContextLocal(), flax::str(js, key), v));
 }
-bool beginEnum(flax::V8Session& js, flax::V8Value value, bool load,
-               uint32_t& out, bool optional = false) {
+bool beginEnum(flax::V8Session& js,
+               flax::V8Value value,
+               bool load,
+               uint32_t& out,
+               bool optional = false) {
   if (optional && value->IsUndefined()) {
     out = 0;
     return true;
   }
-  if (!value->IsString()) return false;
+  if (!value->IsString())
+    return false;
   if (value->StrictEquals(flax::str(js, load ? "load" : "store"))) {
     out = FLAX_BEGIN_LOAD_OR_STORE;
     return true;
@@ -447,7 +462,7 @@ flax::V8Value tryBeginRenderPass(NativeWebGpuCommands& owner,
     return v8::Undefined(js.isolate);
   };
   auto receiver = webGpuPeer(owner, args[0], kWebGpuCommandEncoder);
-  if (!owner.beginBinding || !receiver || !beginOrdinary(args[1]) ||
+  if (owner.beginResource.IsEmpty() || !receiver || !beginOrdinary(args[1]) ||
       args[1]->IsArray() || !beginOrdinary(args[2]))
     return unsupported();
   auto input = args[1].As<v8::Object>();
@@ -473,17 +488,20 @@ flax::V8Value tryBeginRenderPass(NativeWebGpuCommands& owner,
   std::string labelBytes;
   labelBytes.reserve(labelUnits.size());
   for (auto c : labelUnits) {
-    if (c > 127) return unsupported();
+    if (c > 127)
+      return unsupported();
     labelBytes.push_back(static_cast<char>(c));
   }
   std::vector<flax::V8Value> colorInputs;
-  if (!beginArray(owner, colorsValue, colorInputs, 1, 8)) return unsupported();
+  if (!beginArray(owner, colorsValue, colorInputs, 1, 8))
+    return unsupported();
   std::vector<BeginColor> colors;
   colors.reserve(colorInputs.size());
   auto canonicalColors = v8::Array::New(js.isolate, colorInputs.size());
   for (size_t i = 0; i < colorInputs.size(); ++i) {
     auto item = colorInputs[i];
-    if (!beginOrdinary(item) || item->IsArray()) return unsupported();
+    if (!beginOrdinary(item) || item->IsArray())
+      return unsupported();
     auto object = item.As<v8::Object>();
     BeginColor c;
     c.canonical = v8::Object::New(js.isolate);
@@ -508,7 +526,8 @@ flax::V8Value tryBeginRenderPass(NativeWebGpuCommands& owner,
       v8::Local<v8::Object> canonicalClear;
       if (clear->IsArray()) {
         std::vector<flax::V8Value> nums;
-        if (!beginArray(owner, clear, nums, 4, 4)) return unsupported();
+        if (!beginArray(owner, clear, nums, 4, 4))
+          return unsupported();
         auto a = v8::Array::New(js.isolate, 4);
         for (unsigned n = 0; n < 4; ++n) {
           if (!nums[n]->IsNumber() ||
@@ -561,11 +580,14 @@ flax::V8Value tryBeginRenderPass(NativeWebGpuCommands& owner,
         "stencilReadOnly", "stencilStoreOp",    "view"};
     std::array<flax::V8Value, 9> v;
     for (unsigned n = 0; n < 9; ++n)
-      if (!beginField(js, object, fields[n], v[n])) return unsupported();
+      if (!beginField(js, object, fields[n], v[n]))
+        return unsupported();
     if (!v[0]->IsUndefined()) {
-      if (!v[0]->IsNumber()) return unsupported();
+      if (!v[0]->IsNumber())
+        return unsupported();
       float x = static_cast<float>(v[0].As<v8::Number>()->Value());
-      if (!std::isfinite(x)) return unsupported();
+      if (!std::isfinite(x))
+        return unsupported();
       depth.depthClearValue = x;
       depth.hasDepthClearValue = 1;
       beginPut(js, canonicalDepth, fields[0], v8::Number::New(js.isolate, x));
@@ -581,7 +603,8 @@ flax::V8Value tryBeginRenderPass(NativeWebGpuCommands& owner,
     depth.stencilLoadOp = sl;
     depth.stencilStoreOp = ss;
     for (unsigned n : {2u, 6u}) {
-      if (!v[n]->IsUndefined() && !v[n]->IsBoolean()) return unsupported();
+      if (!v[n]->IsUndefined() && !v[n]->IsBoolean())
+        return unsupported();
       auto b = v8::Boolean::New(js.isolate, v[n]->IsTrue());
       beginPut(js, canonicalDepth, fields[n], b);
     }
@@ -594,9 +617,11 @@ flax::V8Value tryBeginRenderPass(NativeWebGpuCommands& owner,
     beginPut(js, canonicalDepth, fields[4],
              v8::Number::New(js.isolate, stencil));
     for (unsigned n : {1u, 3u, 5u, 7u})
-      if (!v[n]->IsUndefined()) beginPut(js, canonicalDepth, fields[n], v[n]);
+      if (!v[n]->IsUndefined())
+        beginPut(js, canonicalDepth, fields[n], v[n]);
     depthView = v[8];
-    if (!webGpuPeer(owner, depthView, kWebGpuTextureView)) return unsupported();
+    if (!webGpuPeer(owner, depthView, kWebGpuTextureView))
+      return unsupported();
     beginPut(js, canonicalDepth, "view", depthView);
   }
   // Commit: all eligibility guards completed. Exceptions propagate; no replay
@@ -607,13 +632,15 @@ flax::V8Value tryBeginRenderPass(NativeWebGpuCommands& owner,
     auto result = local(
         owner.beginResource.Get(js.isolate)
             ->Call(js.getContextLocal(), v8::Undefined(js.isolate), 2, call));
-    return pointer(js, result, true);
+    return webGpuPointer(result, true);
   };
   for (auto& c : colors) {
-    if (!c.resolve->IsUndefined()) resource(c.resolve, 0);
+    if (!c.resolve->IsUndefined())
+      resource(c.resolve, 0);
     resource(c.view, 0);
   }
-  if (!depthValue->IsUndefined()) resource(depthView, 0);
+  if (!depthValue->IsUndefined())
+    resource(depthView, 0);
   // Preserve the original packer's resource-validation order too.
   std::vector<FlaxBeginPassColor> nativeColors;
   nativeColors.reserve(colors.size());
@@ -623,7 +650,8 @@ flax::V8Value tryBeginRenderPass(NativeWebGpuCommands& owner,
       c.packet.resolveTarget = resource(c.resolve, 1);
     nativeColors.push_back(c.packet);
   }
-  if (!depthValue->IsUndefined()) depth.view = resource(depthView, 1);
+  if (!depthValue->IsUndefined())
+    depth.view = resource(depthView, 1);
   beginPut(js, output, "label", label);
   beginPut(js, output, "colorAttachments", canonicalColors);
   if (!depthValue->IsUndefined())
@@ -637,41 +665,41 @@ flax::V8Value tryBeginRenderPass(NativeWebGpuCommands& owner,
   packet.labelLength = labelBytes.size();
   packet.colorCount = nativeColors.size();
   packet.colors = nativeColors.data();
-  if (!depthValue->IsUndefined()) packet.depth = &depth;
-  std::optional<Entry> entry;
-  if (owner.runtime) entry.emplace(owner.runtime);
-  auto& state = *owner.state;
-  auto& binding = *owner.beginBinding;
-  checkOpen(js, state, *binding.library);
-  auto savedError = std::move(state.callbackError);
-  state.callbackError.clear();
-  ++binding.library->active;
-  ++calls;
-  OwnerCall ownerCall(state);
-  state.cancelDeliveries();
-  auto result = reinterpret_cast<void* (*)(const FlaxBeginPass*)>(
-      binding.address)(&packet);
-  {
-    std::lock_guard<std::mutex> lock(state.queueMutex);
-    if (state.callbackError.empty())
-      state.callbackError = std::move(state.foreignCallbackError);
-    state.foreignCallbackError.clear();
-  }
-  --binding.library->active;
-  auto callbackError = std::move(state.callbackError);
-  state.callbackError = std::move(savedError);
-  if (!callbackError.empty())
-    fail(js, callbackError, "ERR_FFI_CALLBACK_FAILED");
-  if (!owner.runtime) state.drain(js);
-  return v8::BigInt::NewFromUnsigned(js.isolate,
-                                     reinterpret_cast<uintptr_t>(result));
+  if (!depthValue->IsUndefined())
+    packet.depth = &depth;
+  owner.provider->requireOpen();
+  return webGpuAddress(js, owner.provider->api.begin_pass(&packet));
 }
 
-void installNativeWebGpuCommands(FlaxRuntime* runtime, flax::V8Session& js,
-                                 const std::shared_ptr<State>& state) {
-  auto memory = flax::asObject(
-      js, flax::get(js, js.getContextLocal()->Global(), "__flaxFfiMemory"));
-  // Capture before host/user scripts. Actual Array intrinsics come from V8.
+v8::Local<v8::Object> installNativeWebGpuCommands(
+    const std::shared_ptr<WebGpuProvider>& provider,
+    const flax::V8Info& args) {
+  auto& js = provider->js;
+  if (args.Length() != 4 || !args[0]->IsObject() || !args[1]->IsObject())
+    throw std::invalid_argument("Invalid WebGPU command installation");
+  auto owner = std::make_shared<NativeWebGpuCommands>(provider);
+  owner->index16 = unsignedInteger(args[2], UINT32_MAX);
+  owner->index32 = unsignedInteger(args[3], UINT32_MAX);
+  const auto pointer = kFlaxWebGpuPointer;
+  const auto u32 = kFlaxWebGpuU32;
+  const auto u64 = kFlaxWebGpuU64;
+  owner->commands = {
+      &provider->operation("wgpuQueueWriteBuffer", kFlaxWebGpuVoid,
+                           {pointer, pointer, u64, pointer, u64}),
+      &provider->operation("wgpuRenderPassEncoderSetPipeline", kFlaxWebGpuVoid,
+                           {pointer, pointer}),
+      &provider->operation("wgpuRenderPassEncoderSetBindGroup", kFlaxWebGpuVoid,
+                           {pointer, u32, pointer, u64, pointer}),
+      &provider->operation("wgpuRenderPassEncoderSetVertexBuffer",
+                           kFlaxWebGpuVoid, {pointer, u32, pointer, u64, u64}),
+      &provider->operation("wgpuRenderPassEncoderSetIndexBuffer",
+                           kFlaxWebGpuVoid, {pointer, pointer, u32, u64, u64}),
+      &provider->operation("wgpuRenderPassEncoderDraw", kFlaxWebGpuVoid,
+                           {pointer, u32, u32, u32, u32}),
+      &provider->operation("wgpuRenderPassEncoderDrawIndexed", kFlaxWebGpuVoid,
+                           {pointer, u32, u32, u32, kFlaxWebGpuI32, u32}),
+  };
+
   auto intrinsicTemplate = v8::ObjectTemplate::New(js.isolate);
   intrinsicTemplate->SetIntrinsicDataProperty(flax::str(js, "values"),
                                               v8::kArrayProto_values);
@@ -688,184 +716,99 @@ void installNativeWebGpuCommands(FlaxRuntime* runtime, flax::V8Session& js,
   flax::V8Value next;
   if (!beginOwn(js, iteratorPrototype, flax::str(js, "next"), next) ||
       !next->IsFunction())
-    fail(js, "Missing intrinsic Array iterator");
-  struct BeginIntrinsics {
-    v8::Global<v8::Object> prototype, iteratorPrototype;
-    v8::Global<v8::Function> values, next;
-  };
-  auto intrinsics = std::make_shared<BeginIntrinsics>();
-  intrinsics->prototype.Reset(js.isolate, arrayPrototype);
-  intrinsics->iteratorPrototype.Reset(js.isolate, iteratorPrototype);
-  intrinsics->values.Reset(js.isolate, values);
-  intrinsics->next.Reset(js.isolate, next.As<v8::Function>());
-  setValue(
-      js, memory, "installWebGpuCommands",
+    throw std::runtime_error("Missing intrinsic Array iterator");
+  owner->arrayPrototype.Reset(js.isolate, arrayPrototype);
+  owner->arrayIteratorPrototype.Reset(js.isolate, iteratorPrototype);
+  owner->arrayValues.Reset(js.isolate, values);
+  owner->arrayNext.Reset(js.isolate, next.As<v8::Function>());
+
+  for (unsigned i = 0; i < kWebGpuCommandCount; ++i) {
+    auto prototype = args[i == kWebGpuWriteBuffer ? 0 : 1].As<v8::Object>();
+    const auto* name = nativeWebGpuCommandNames[i];
+    auto original = flax::asFunction(js, flax::get(js, prototype, name));
+    owner->originals[i].Reset(js.isolate, original);
+    const auto length =
+        unsignedInteger(flax::get(js, original, "length"), UINT32_MAX);
+    auto function = flax::hostFunction(
+        js, name, length, [owner, i](const flax::V8Info& info) {
+          return invokeWebGpuCommand(*owner,
+                                     static_cast<NativeWebGpuCommand>(i), info);
+        });
+    setWebGpuProperty(js, prototype, name, function);
+  }
+
+  auto capability = v8::Object::New(js.isolate);
+  setWebGpuProperty(
+      js, capability, "attach",
       flax::hostFunction(
-          js, "installWebGpuCommands", 5,
-          [runtime, state, &js,
-           intrinsics](const flax::V8Info& args) -> flax::V8Value {
-            std::optional<Entry> entry;
-            if (runtime) entry.emplace(runtime);
-            if (args.Length() != 5 || !args[0]->IsObject() ||
-                !args[1]->IsObject() || !args[2]->IsArray())
-              fail(js, "Invalid WebGPU command installation");
-            auto owner =
-                std::make_shared<NativeWebGpuCommands>(runtime, js, state);
-            owner->arrayPrototype.Reset(js.isolate,
-                                        intrinsics->prototype.Get(js.isolate));
-            owner->arrayIteratorPrototype.Reset(
-                js.isolate, intrinsics->iteratorPrototype.Get(js.isolate));
-            owner->arrayValues.Reset(js.isolate,
-                                     intrinsics->values.Get(js.isolate));
-            owner->arrayNext.Reset(js.isolate,
-                                   intrinsics->next.Get(js.isolate));
-            const std::vector<std::vector<Type>> signatures = {
-                {Type::Pointer, Type::Pointer, Type::U64, Type::Pointer,
-                 Type::U64},
-                {Type::Pointer, Type::Pointer},
-                {Type::Pointer, Type::U32, Type::Pointer, Type::U64,
-                 Type::Pointer},
-                {Type::Pointer, Type::U32, Type::Pointer, Type::U64, Type::U64},
-                {Type::Pointer, Type::Pointer, Type::U32, Type::U64, Type::U64},
-                {Type::Pointer, Type::U32, Type::U32, Type::U32, Type::U32},
-                {Type::Pointer, Type::U32, Type::U32, Type::U32, Type::I32,
-                 Type::U32}};
-            auto functions = args[2].As<v8::Array>();
-            if (functions->Length() != kWebGpuCommandCount)
-              fail(js, "Expected seven WebGPU command bindings");
-            for (unsigned i = 0; i < kWebGpuCommandCount; ++i) {
-              auto binding =
-                  boundFunction(js, *state, flax::get(js, functions, i));
-              if (binding->result->kind != Type::Void || binding->variadic ||
-                  binding->arguments.size() != signatures[i].size() ||
-                  (i && binding->library != owner->bindings[0]->library) ||
-                  binding->library->state.lock() != state)
-                fail(js, "Invalid WebGPU command ABI or owner");
-              for (size_t j = 0; j < signatures[i].size(); ++j)
-                if (binding->arguments[j]->kind != signatures[i][j])
-                  fail(js, "Invalid WebGPU command argument type");
-              owner->bindings[i] = binding;
-            }
-            owner->index16 = integer<uint32_t>(js, args[3]);
-            owner->index32 = integer<uint32_t>(js, args[4]);
-            for (unsigned i = 0; i < kWebGpuCommandCount; ++i) {
-              auto prototype =
-                  args[i == kWebGpuWriteBuffer ? 0 : 1].As<v8::Object>();
-              auto original = flax::asFunction(
-                  js, flax::get(js, prototype, nativeWebGpuCommandNames[i]));
-              owner->originals[i].Reset(js.isolate, original);
-              const auto length =
-                  integer<uint32_t>(js, flax::get(js, original, "length"));
-              auto function = flax::hostFunction(
-                  js, nativeWebGpuCommandNames[i], length,
-                  [owner, i](const flax::V8Info& call) {
-                    return invokeWebGpuCommand(
-                        *owner, static_cast<NativeWebGpuCommand>(i), call);
-                  });
-              flax::check(prototype->DefineOwnProperty(
-                  js.getContextLocal(),
-                  flax::str(js, nativeWebGpuCommandNames[i]), function,
-                  v8::None));
-            }
-            auto capability = v8::Object::New(js.isolate);
-            setValue(
-                js, capability, "attach",
-                flax::hostFunction(
-                    js, "attach", 3,
-                    [owner, &js](const flax::V8Info& call) -> flax::V8Value {
-                      const char* kinds[] = {
-                          "GPUQueue",      "GPURenderPassEncoder",
-                          "GPUBuffer",     "GPURenderPipeline",
-                          "GPUBindGroup",  "GPUCommandEncoder",
-                          "GPUTextureView"};
-                      const auto name = text(js, call[1]);
-                      unsigned kind = 0;
-                      while (kind < kWebGpuResourceCount && name != kinds[kind])
-                        ++kind;
-                      if (kind == kWebGpuResourceCount)
-                        return v8::Undefined(js.isolate);
-                      checkOpen(js, *owner->state,
-                                *owner->bindings[0]->library);
-                      if (!owner->live || !call[0]->IsObject() ||
-                          call[0]->IsProxy())
-                        fail(js, "Invalid WebGPU wrapper");
-                      auto object = call[0].As<v8::Object>();
-                      if (!local(object->GetPrivate(
-                                     js.getContextLocal(),
-                                     js.isolateData->nativeStateKey()))
-                               ->IsUndefined())
-                        fail(js,
-                             "NativeWebGpuCommands wrapper already has native "
-                             "metadata");
-                      auto peer = std::make_shared<NativeWebGpuPeer>();
-                      peer->owner = owner;
-                      peer->kind = static_cast<NativeWebGpuResourceKind>(kind);
-                      peer->handle = pointer(js, call[2], true);
-                      flax::setNativeState(js, object, peer,
-                                           &nativeWebGpuPeerTag);
-                      return v8::Undefined(js.isolate);
-                    }));
-            setValue(
-                js, capability, "configureBeginRenderPass",
-                flax::hostFunction(
-                    js, "configureBeginRenderPass", 3,
-                    [owner, &js](const flax::V8Info& a) -> flax::V8Value {
-                      auto b = boundFunction(js, *owner->state, a[0]);
-                      auto query = boundFunction(js, *owner->state, a[1]);
-                      if (b->result->kind != Type::Pointer || b->variadic ||
-                          b->arguments.size() != 1 ||
-                          b->arguments[0]->kind != Type::Pointer ||
-                          b->library != owner->bindings[0]->library ||
-                          query->result->kind != Type::U32 || query->variadic ||
-                          query->arguments.size() != 4 ||
-                          query->library != b->library || !a[2]->IsFunction())
-                        fail(js, "Invalid beginRenderPass adapter ABI");
-                      for (const auto& type : query->arguments)
-                        if (type->kind != Type::U32)
-                          fail(js, "Invalid beginRenderPass query ABI");
-                      // Invoke the bound query normally: its existing FFI
-                      // transaction owns the image.
-                      flax::V8Value sizes[] = {
-                          v8::Integer::NewFromUnsigned(js.isolate,
-                                                       FLAX_BEGIN_PASS_VERSION),
-                          v8::Integer::NewFromUnsigned(js.isolate,
-                                                       sizeof(FlaxBeginPass)),
-                          v8::Integer::NewFromUnsigned(
-                              js.isolate, sizeof(FlaxBeginPassColor)),
-                          v8::Integer::NewFromUnsigned(
-                              js.isolate, sizeof(FlaxBeginPassDepth))};
-                      auto supported = local(a[1].As<v8::Function>()->Call(
-                          js.getContextLocal(), v8::Undefined(js.isolate), 4,
-                          sizes));
-                      if (!supported->IsUint32() ||
-                          supported.As<v8::Uint32>()->Value() != 1)
-                        return v8::False(js.isolate);
-                      owner->beginBinding = b;
-                      owner->beginResource.Reset(js.isolate,
-                                                 a[2].As<v8::Function>());
-                      return v8::True(js.isolate);
-                    }));
-            setValue(js, capability, "tryBeginRenderPass",
-                     flax::hostFunction(js, "tryBeginRenderPass", 3,
-                                        [owner](const flax::V8Info& a) {
-                                          return tryBeginRenderPass(*owner, a);
-                                        }));
-            setValue(
-                js, capability, "readyBindGroup",
-                flax::hostFunction(
-                    js, "readyBindGroup", 2,
-                    [owner, &js](const flax::V8Info& call) -> flax::V8Value {
-                      auto peer = webGpuPeer(*owner, call[0], kWebGpuBindGroup);
-                      if (peer) peer->bindingReady = call[1]->IsTrue();
-                      return v8::Undefined(js.isolate);
-                    }));
-            setValue(js, capability, "close",
-                     flax::hostFunction(
-                         js, "close", 0,
+          js, "attach", 3,
+          [owner, &js](const flax::V8Info& info) -> flax::V8Value {
+            constexpr std::string_view kinds[] = {
+                "GPUQueue",      "GPURenderPassEncoder",
+                "GPUBuffer",     "GPURenderPipeline",
+                "GPUBindGroup",  "GPUCommandEncoder",
+                "GPUTextureView"};
+            const auto name = flax::utf8(js, info[1]);
+            unsigned kind = 0;
+            while (kind < kWebGpuResourceCount && name != kinds[kind])
+              ++kind;
+            if (kind == kWebGpuResourceCount)
+              return v8::Undefined(js.isolate);
+            owner->provider->requireOpen();
+            if (!owner->live || !info[0]->IsObject() || info[0]->IsProxy())
+              throw std::invalid_argument("Invalid WebGPU wrapper");
+            auto object = info[0].As<v8::Object>();
+            if (!local(object->GetPrivate(js.getContextLocal(),
+                                          js.isolateData->nativeStateKey()))
+                     ->IsUndefined())
+              throw std::invalid_argument(
+                  "WebGPU wrapper already has native metadata");
+            auto peer = std::make_shared<NativeWebGpuPeer>();
+            peer->owner = owner;
+            peer->kind = static_cast<NativeWebGpuResourceKind>(kind);
+            peer->handle = webGpuPointer(info[2], true);
+            flax::setNativeState(js, object, peer, &nativeWebGpuPeerTag);
+            return v8::Undefined(js.isolate);
+          }));
+  setWebGpuProperty(
+      js, capability, "configureBeginRenderPass",
+      flax::hostFunction(
+          js, "configureBeginRenderPass", 1,
+          [owner, &js](const flax::V8Info& info) -> flax::V8Value {
+            owner->provider->requireOpen();
+            const auto& api = owner->provider->api;
+            if (api.query_begin_pass(FLAX_BEGIN_PASS_VERSION,
+                                     sizeof(FlaxBeginPass),
+                                     sizeof(FlaxBeginPassColor),
+                                     sizeof(FlaxBeginPassDepth)) != 1)
+              return v8::False(js.isolate);
+            owner->beginResource.Reset(js.isolate,
+                                       flax::asFunction(js, info[0]));
+            return v8::True(js.isolate);
+          }));
+  setWebGpuProperty(js, capability, "tryBeginRenderPass",
+                    flax::hostFunction(js, "tryBeginRenderPass", 3,
+                                       [owner](const flax::V8Info& info) {
+                                         return tryBeginRenderPass(*owner,
+                                                                   info);
+                                       }));
+  setWebGpuProperty(
+      js, capability, "readyBindGroup",
+      flax::hostFunction(
+          js, "readyBindGroup", 2,
+          [owner, &js](const flax::V8Info& info) -> flax::V8Value {
+            auto peer = webGpuPeer(*owner, info[0], kWebGpuBindGroup);
+            if (peer)
+              peer->bindingReady = info[1]->IsTrue();
+            return v8::Undefined(js.isolate);
+          }));
+  setWebGpuProperty(
+      js, capability, "close",
+      flax::hostFunction(js, "close", 0,
                          [owner, &js](const flax::V8Info&) -> flax::V8Value {
                            owner->live = false;
+                           owner->beginResource.Reset();
                            return v8::Undefined(js.isolate);
                          }));
-            return capability;
-          }));
+  return capability;
 }

@@ -53,6 +53,13 @@ void wakeWorker(int64_t port, int64_t id) {
   Dart_PostCObject(port, &message);
 }
 
+void interruptAttachedWorker(WorkerChannel& channel) {
+  channel.child->worker_termination_requested.store(true,
+                                                     std::memory_order_release);
+  channel.child->isolate->TerminateExecution();
+  wakeWorker(channel.childPort, 0);
+}
+
 // Registry operations are called with workersMutex held. Endpoint addresses
 // are stable until erasure and tickets are never reused.
 MessagePortEndpoint* ownedMessagePort(V8Session* owner, uint64_t ticket) {
@@ -994,8 +1001,7 @@ void interruptWorker(uint64_t id) {
   discardWorkerQueue(channel.parentQueue);
   discardWorkerQueue(channel.childQueue);
   if (channel.child) {
-    channel.child->isolate->TerminateExecution();
-    wakeWorker(channel.childPort, 0);
+    interruptAttachedWorker(channel);
   } else
     workerChannels.erase(found);
 }
@@ -1016,8 +1022,7 @@ void retireWorkerRuntime(V8Session& runtime) {
       discardWorkerQueue(channel.parentQueue);
       discardWorkerQueue(channel.childQueue);
       if (channel.child) {
-        channel.child->isolate->TerminateExecution();
-        wakeWorker(channel.childPort, 0);
+        interruptAttachedWorker(channel);
       }
     }
     if (channel.child == state) {

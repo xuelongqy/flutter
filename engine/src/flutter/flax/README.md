@@ -354,12 +354,17 @@ the companion Flax experiment's seven source overlays; no source-copy or Ninja-e
 rewrite is part of the maintained build. Shared image operations are exported by both
 the framework and tester. Image argument errors return across the Dart boundary.
 
-`engine_webgpu.h` defines optional interop profile 1, independent of native ABI 2,
-UI protocol 24 and Dedicated Worker profile 2. The companion plugin checks this profile
-and mapped-buffer functions before creating a Dawn context. Mapped buffers reject
-structuredClone and Worker transfers before detaching any ordinary buffer, including
-protection introduced by a getter during serialization. Native detachment checks its
-key-aware result. Ordinary transfers retain native BackingStore ownership.
+The companion plugin asks `engine_webgpu.h` for a private V8 capability using its
+bundled Dawn image. The root UI isolate validates its Impeller Metal renderer during
+installation. Selected Workers receive a separate capability and Dawn context. The
+versioned `webgpu_native.h` table dispatches the supported operations with native
+signatures compiled against Dawn's pinned headers. Dawn notifications signal the
+owner runtime's wakeup port and deliver events during its checkpoint.
+
+Mapped buffers reject structuredClone and Worker transfers before detaching any ordinary
+buffer, including protection introduced by a getter during serialization. The provider
+detaches live mapped buffers before releasing their native storage. Transfer tokens
+retain their native image through the V8 BackingStore.
 
 The internal `FLAX_ENABLE_METAL_INTEROP` define enables the texture/fence selectors only
 for maintained macOS builds. Other engine platforms and ordinary Flutter texture paths

@@ -27,7 +27,6 @@ void flaxFfiExperimentShutdown(FlaxRuntime*);
 #include "flax/engine_modules.h"
 #include "flax/engine_webgpu.h"
 #include "flax/engine_workers.h"
-#include "flax/webgpu_begin_pass.h"
 #include "flutter/fml/build_config.h"
 #include "flutter/lib/ui/ui_dart_state.h"
 #include "joint_gc.h"
@@ -66,6 +65,9 @@ struct FlaxRuntime {
   bool disposing = false, cold = true, detached = false;
   int64_t wakeupPort = 0;
   std::unique_ptr<flax::V8Session> js;
+#if defined(FLAX_ENABLE_METAL_INTEROP)
+  std::shared_ptr<flax::WebGpuProvider> webgpu;
+#endif
   v8::Global<v8::Function> byteView, arrayBufferConstructor, bigIntConstructor,
       bigIntText, bufferView, memberLookup;
   std::vector<std::unique_ptr<ProxyMember>> members;
@@ -263,7 +265,13 @@ void clearRuntime(FlaxRuntime* runtime) {
     runtime->bufferView.Reset();
     runtime->members.clear();
     runtime->memberLookup.Reset();
-    flax::closeEngineRuntime(*runtime->js);
+    flax::closeEngineRuntime(js);
+#if defined(FLAX_ENABLE_METAL_INTEROP)
+    if (runtime->webgpu) {
+      flax::closeWebGpu(*runtime->webgpu);
+      runtime->webgpu.reset();
+    }
+#endif
   }
   runtime->js.reset();
 }
@@ -674,7 +682,23 @@ int32_t drainMicrotasks(FlaxRuntime* runtime, int32_t hint, int32_t* complete,
     if (runtime->depth > 1)
       throw BridgeError(FLAX_STATE_ERROR,
                         "Cannot drain microtasks during a callback");
+    const auto checkWorkerTermination = [&] {
+      if (runtime->js->worker_termination_requested.load(
+              std::memory_order_acquire)) {
+        throw BridgeError(FLAX_STATE_ERROR, "Worker execution terminated");
+      }
+    };
+    checkWorkerTermination();
+#if defined(FLAX_ENABLE_METAL_INTEROP)
+    if (runtime->webgpu) {
+      flax::checkpointWebGpu(*runtime->webgpu);
+      checkWorkerTermination();
+    }
+#endif
     runtime->js->microtasks->PerformCheckpoint(runtime->js->isolate);
+    // V8 can consume the interrupt while unwinding a microtask. The Worker
+    // must exit the Dart checkpoint even when V8 returns successfully.
+    checkWorkerTermination();
     *complete = 1;
   });
 }
@@ -1447,5 +1471,34 @@ flax_webgpu_renderer_supported() {
   } catch (...) {
     return 0;
   }
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t
+flax_engine_install_webgpu(FlaxRuntime* runtime,
+                           const uint8_t* path,
+                           size_t path_length,
+                           FlaxValueId* output,
+                           FlaxError* error) {
+  return enter(runtime, error, [&] {
+    if (!output)
+      throw BridgeError(FLAX_ARGUMENT_ERROR, "Null WebGPU capability output");
+    *output = 0;
+    if (!runtime->detached && !flax_webgpu_renderer_supported()) {
+      throw BridgeError(
+          FLAX_STATE_ERROR,
+          "WebGPU requires the current UI isolate to use Impeller Metal");
+    }
+    if (runtime->webgpu)
+      throw BridgeError(FLAX_STATE_ERROR, "WebGPU is already installed");
+    auto image_path = text(path, path_length);
+    if (image_path.empty() || image_path.find('\0') != std::string::npos)
+      throw BridgeError(FLAX_ARGUMENT_ERROR, "Invalid bundled WebGPU image path");
+    if (!runtime->js->wakeup || !runtime->js->wakeup->port.load())
+      throw BridgeError(FLAX_STATE_ERROR, "WebGPU requires a runtime wakeup port");
+    auto provider =
+        flax::loadWebGpu(*runtime->js, image_path, runtime->detached);
+    *output = keep(runtime, flax::webGpuCapability(provider));
+    runtime->webgpu = std::move(provider);
+  });
 }
 #endif

@@ -592,7 +592,6 @@ std::shared_ptr<Binding> boundFunction(flax::V8Session& js, State& state,
   checkOpen(js, state, *peer->binding->library);
   return peer->binding;
 }
-#include "webgpu_commands.inc"
 
 flax::V8Value ownedArrayBuffer(flax::V8Session& js, State& state,
                                const flax::V8Info& args, size_t count) {
@@ -790,7 +789,6 @@ void installGlobals(FlaxRuntime* runtime, flax::V8Session& js,
   state->js = &js;
   installMemory(runtime, js, state);
   installCalls(js, state);
-  installNativeWebGpuCommands(runtime, js, state);
   setValue(js, js.getContextLocal()->Global(), "__flaxFfiDlopen",
            flax::hostFunction(js, "DynamicLibrary", 1,
                               [runtime, state,

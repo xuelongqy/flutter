@@ -84,6 +84,7 @@ if (flax_enable_runtime) {
     defines = [ "FLAX_BUILDING_BRIDGE" ]
     if (is_mac) {
       defines += [ "FLAX_ENABLE_METAL_INTEROP" ]
+      sources += [ "native/src/webgpu.cpp" ]
     }
     if (is_mac || is_ios) {
       defines += [ "FLAX_ENABLE_FFI" ]
