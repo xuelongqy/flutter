@@ -53,6 +53,7 @@ impeller_shaders("entity_shaders") {
     "shaders/tiled_texture_fill.frag",
     "shaders/tiled_texture_fill_external.frag",
     "shaders/texture_fill_strict_src.frag",
+    "shaders/blending/canvas_plus.frag",
     "shaders/blending/porter_duff_blend.frag",
     "shaders/blending/porter_duff_blend.vert",
     "shaders/filters/border_mask_blur.frag",
@@ -62,6 +63,7 @@ impeller_shaders("entity_shaders") {
     "shaders/filters/gaussian.frag",
     "shaders/filters/yuv_to_rgb_filter.frag",
     "shaders/filters/srgb_to_linear_filter.frag",
+    "shaders/filters/canvas_color_space.frag",
     "shaders/filters/linear_to_srgb_filter.frag",
     "shaders/filters/morphology_filter.frag",
     "shaders/blending/vertices_uber_1.frag",
@@ -110,6 +112,7 @@ impeller_shaders("framebuffer_blend_entity_shaders") {
 
   shaders = [
     "shaders/blending/canvas_color_matrix_screen.frag",
+    "shaders/blending/canvas_plus_fetch.frag",
     "shaders/blending/framebuffer_blend.vert",
     "shaders/blending/framebuffer_blend.frag",
   ]
@@ -124,6 +127,8 @@ impeller_component("entity") {
     "contents/anonymous_contents.h",
     "contents/atlas_contents.cc",
     "contents/atlas_contents.h",
+    "contents/canvas_plus_contents.cc",
+    "contents/canvas_plus_contents.h",
     "contents/circle_contents.cc",
     "contents/circle_contents.h",
     "contents/clip_contents.cc",

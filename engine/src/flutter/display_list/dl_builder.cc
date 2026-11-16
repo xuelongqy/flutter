@@ -2054,6 +2054,7 @@ bool DisplayListBuilder::paint_nops_on_transparency() {
     case DlBlendMode::kSrcOut:    // r = s * (1-da)
     case DlBlendMode::kDstATop:   // r = d*sa + s*(1-da)
     case DlBlendMode::kModulate:  // r = s*d
+    case DlBlendMode::kPlus:      // r = min(s+d,1), including HDR destinations
       return false;
       break;
 
@@ -2065,7 +2066,6 @@ bool DisplayListBuilder::paint_nops_on_transparency() {
     case DlBlendMode::kDstOut:      // r = d * (1-sa)
     case DlBlendMode::kSrcATop:     // r = s*da + d*(1-sa)
     case DlBlendMode::kXor:         // r = s*(1-da) + d*(1-sa)
-    case DlBlendMode::kPlus:        // r = min(s + d, 1)
     case DlBlendMode::kScreen:      // r = s + d - s*d
     case DlBlendMode::kOverlay:     // multiply or screen, depending on dest
     case DlBlendMode::kDarken:      // rc = s + d - max(s*da, d*sa),

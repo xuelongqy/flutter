@@ -942,9 +942,13 @@ void DlDispatcherBase::drawShadow(const DlPath& path,
 
 static bool RequiresReadbackForBlends(
     const ContentContext& renderer,
+    const RenderTarget& target,
     flutter::DlBlendMode max_root_blend_mode) {
   return !renderer.GetDeviceCapabilities().SupportsFramebufferFetch() &&
-         max_root_blend_mode > Entity::kLastPipelineBlendMode;
+         (max_root_blend_mode > Entity::kLastPipelineBlendMode ||
+          (max_root_blend_mode >= flutter::DlBlendMode::kPlus &&
+           target.GetRenderTargetTexture()->GetTextureDescriptor().format ==
+               PixelFormat::kR16G16B16A16Float));
 }
 
 CanvasDlDispatcher::CanvasDlDispatcher(ContentContext& renderer,
@@ -958,7 +962,9 @@ CanvasDlDispatcher::CanvasDlDispatcher(ContentContext& renderer,
               render_target,
               is_onscreen,
               has_root_backdrop_filter ||
-                  RequiresReadbackForBlends(renderer, max_root_blend_mode),
+                  RequiresReadbackForBlends(renderer,
+                                            render_target,
+                                            max_root_blend_mode),
               cull_rect),
       renderer_(renderer) {}
 

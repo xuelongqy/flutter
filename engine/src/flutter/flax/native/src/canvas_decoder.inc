@@ -8,8 +8,8 @@
 #include <regex>
 #include <sstream>
 #include "../include/flax/canvas.h"
+#include "../include/flax/engine_images.h"
 #include "flutter/display_list/dl_builder.h"
-#include "third_party/tonic/converter/dart_converter.h"
 #include "flutter/display_list/effects/color_sources/dl_conical_gradient_color_source.h"
 #include "flutter/display_list/effects/color_sources/dl_image_color_source.h"
 #include "flutter/display_list/effects/color_sources/dl_linear_gradient_color_source.h"
@@ -23,6 +23,7 @@
 #include "flutter/fml/synchronization/waitable_event.h"
 #include "flutter/lib/ui/painting/canvas.h"
 #include "flutter/lib/ui/painting/display_list_image_gpu.h"
+#include "third_party/tonic/converter/dart_converter.h"
 #if !SLIMPELLER
 #include "flutter/lib/ui/painting/display_list_deferred_image_gpu_skia.h"
 #endif
@@ -35,18 +36,20 @@
 #include "third_party/harfbuzz/src/hb-ot.h"
 #include "third_party/skia/include/codec/SkCodec.h"
 #include "third_party/skia/include/codec/SkEncodedOrigin.h"
-#include "third_party/skia/include/core/SkColorSpace.h"
-#include "third_party/skia/include/core/SkSamplingOptions.h"
 #include "third_party/skia/include/codec/SkPixmapUtils.h"
+#include "third_party/skia/include/core/SkColorSpace.h"
 #include "third_party/skia/include/core/SkPathBuilder.h"
 #include "third_party/skia/include/core/SkPathMeasure.h"
 #include "third_party/skia/include/core/SkPathUtils.h"
+#include "third_party/skia/include/core/SkSamplingOptions.h"
 #include "third_party/skia/include/core/SkStream.h"
 #include "third_party/skia/include/encode/SkJpegEncoder.h"
 #include "third_party/skia/include/encode/SkWebpEncoder.h"
 #include "third_party/skia/include/utils/SkParsePath.h"
 #include "third_party/skia/modules/skparagraph/include/ParagraphBuilder.h"
 #include "third_party/skia/modules/skunicode/include/SkUnicode_icu.h"
+#include "third_party/skia/src/core/SkHalf.h"
+#include "third_party/skia/src/core/SkImageInfoPriv.h"
 #include "third_party/skia/src/core/SkUTF.h"
 #if IMPELLER_SUPPORTS_RENDERING
 #include "flutter/impeller/display_list/aiks_context.h"
@@ -130,8 +133,8 @@ struct Reader {
     return SkMatrix::MakeAll(a, c, e, b, d, f, 0, 0, 1);
   }
   DlColor color() {
-    auto channel = [&]() { return float(std::clamp(f64(), 0., 1.)); };
-    const auto r = channel(), g = channel(), b = channel(), a = channel();
+    const float r = f64(), g = f64(), b = f64();
+    const float a = std::clamp(f64(), 0., 1.);
     return DlColor::RGBA(r, g, b, a);
   }
   void done() const {
@@ -544,11 +547,16 @@ struct Surface {
   double width = 0, height = 0;
   bool alpha = true;
 };
+struct RegisteredImage {
+  sk_sp<DlImage> raw;
+  bool display_p3 = false;
+  sk_sp<DlImage> other_space;
+};
 struct Host {
   Dart_Isolate owner = Dart_CurrentIsolate();
   uint64_t next = 1;
   std::unordered_map<uint64_t, Surface> surfaces;
-  std::unordered_map<uint64_t, sk_sp<DlImage>> images;
+  std::unordered_map<uint64_t, RegisteredImage> images;
   std::shared_ptr<txt::FontCollection> fonts;
 };
 std::mutex hosts_mutex;
@@ -1124,8 +1132,8 @@ void draw(DisplayListBuilder& b,
   action(source_builder, paint);
   auto source = source_builder.Build();
   if (has_effects) {
-    // Effects consume an RGBA8 bitmap. Src prevents layer elision from keeping
-    // solid/image opacity in floats while patterns have already quantized it.
+    // Materialize before effects; Src prevents layer elision from keeping
+    // opacity at a different precision than the selected storage.
     DlPaint bitmap;
     bitmap.setBlendMode(DlBlendMode::kSrc);
     DisplayListBuilder bitmap_builder(true);
@@ -1252,26 +1260,52 @@ std::shared_ptr<DlColorSource> gradient(Reader& r, unsigned type) {
       colors.data(), stops.data(), DlTileMode::kClamp, &matrix);
 }
 
-sk_sp<DlImage> pixels(Reader& r, uint32_t w, uint32_t h, bool opaque) {
-  if (w == 0 || h == 0 || uint64_t(w) * h > (r.size - r.offset) / 4 ||
-      w > INT_MAX / 4 || h > INT_MAX)
+sk_sp<DlImage> pixels(Reader& r,
+                      uint32_t w,
+                      uint32_t h,
+                      bool opaque,
+                      bool floating = false,
+                      bool premultiplied = false) {
+  const size_t stride = floating ? 8 : 4;
+  if (w == 0 || h == 0 || uint64_t(w) * h > INT_MAX / stride ||
+      uint64_t(w) * h > (r.size - r.offset) / stride || w > INT_MAX / stride)
     throw std::runtime_error("Invalid canvas pixel dimensions");
-  const size_t count = size_t(w) * h * 4;
+  const size_t count = size_t(w) * h * stride;
   auto data = SkData::MakeWithCopy(r.data + r.offset, count);
   r.offset += count;
-  if (opaque)
-    for (size_t i = 3; i < count; i += 4)
-      static_cast<uint8_t*>(data->writable_data())[i] = 255;
   auto* ui = UIDartState::Current();
-  // ImageData is straight RGBA; GPU texture uploads require premultiplied RGBA.
-  const auto info =
-      SkImageInfo::Make(w, h, kRGBA_8888_SkColorType, kPremul_SkAlphaType);
-  auto* rgba = static_cast<uint8_t*>(data->writable_data());
-  for (size_t i = 0; i < count; i += 4)
-    for (size_t channel = 0; channel < 3; channel++)
-      rgba[i + channel] =
-          (uint32_t(rgba[i + channel]) * rgba[i + 3] + 127) / 255;
-  auto image = SkImages::RasterFromData(info, data, size_t(w) * 4);
+  if (floating && !ui->IsImpellerEnabled())
+    throw std::runtime_error("Float16 images require Impeller");
+  if (floating) {
+    auto* rgba = static_cast<SkHalf*>(data->writable_data());
+    for (size_t i = 0; i < count / 2; i += 4) {
+      float alpha = SkHalfToFloat(rgba[i + 3]);
+      alpha = opaque                 ? 1.f
+              : std::isfinite(alpha) ? std::clamp(alpha, 0.f, 1.f)
+                                     : 0.f;
+      for (size_t channel = 0; channel < 3; channel++) {
+        float value = SkHalfToFloat(rgba[i + channel]);
+        value = std::isfinite(value) ? value : 0.f;
+        rgba[i + channel] =
+            SkFloatToHalf(premultiplied ? value : value * alpha);
+      }
+      rgba[i + 3] = SkFloatToHalf(alpha);
+    }
+  } else {
+    auto* rgba = static_cast<uint8_t*>(data->writable_data());
+    for (size_t i = 0; i < count; i += 4) {
+      if (opaque)
+        rgba[i + 3] = 255;
+      if (!premultiplied)
+        for (size_t channel = 0; channel < 3; channel++)
+          rgba[i + channel] =
+              (uint32_t(rgba[i + channel]) * rgba[i + 3] + 127) / 255;
+    }
+  }
+  const auto info = SkImageInfo::Make(
+      w, h, floating ? kRGBA_F16_SkColorType : kRGBA_8888_SkColorType,
+      kPremul_SkAlphaType);
+  auto image = SkImages::RasterFromData(info, data, size_t(w) * stride);
   if (!image)
     throw std::runtime_error("Cannot create canvas pixel image");
 #if IMPELLER_SUPPORTS_RENDERING
@@ -1280,8 +1314,54 @@ sk_sp<DlImage> pixels(Reader& r, uint32_t w, uint32_t h, bool opaque) {
         image, ui->GetSnapshotDelegate(),
         ui->GetTaskRunners().GetRasterTaskRunner());
 #endif
-  return DlImageGPU::Make(SkiaGPUObject<SkImage>(
-      std::move(image), UIDartState::Current()->GetSkiaUnrefQueue()));
+  return DlImageGPU::Make(
+      SkiaGPUObject<SkImage>(std::move(image), ui->GetSkiaUnrefQueue()));
+}
+
+sk_sp<DlImage> convert_image(sk_sp<DlImage> image, bool source_p3) {
+  auto* ui = UIDartState::Current();
+#if IMPELLER_SUPPORTS_RENDERING
+  if (ui->IsImpellerEnabled()) {
+    DisplayListBuilder builder;
+    builder.DrawImage(image, DlPoint(0, 0), DlImageSampling::kNearestNeighbor,
+                      nullptr);
+    return DlDeferredImageGPUImpeller::Make(
+        builder.Build(), image->GetSize(),
+        source_p3 ? SnapshotPixelFormat::kRGBA16FloatP3ToSRGB
+                  : SnapshotPixelFormat::kRGBA16FloatSRGBToP3,
+        ui->GetSnapshotDelegate(), ui->GetTaskRunners().GetRasterTaskRunner());
+  }
+#endif
+  throw std::runtime_error("Wide-gamut image drawing requires Impeller");
+}
+
+sk_sp<DlImage> command_pixels(Reader& r,
+                              uint32_t w,
+                              uint32_t h,
+                              bool opaque,
+                              bool target_p3) {
+  bool floating = false, source_p3 = false;
+  if (w == 0 || h == 0 || uint64_t(w) * h > INT_MAX / 4)
+    throw std::runtime_error("Invalid canvas pixel dimensions");
+  const uint64_t components = uint64_t(w) * h * 4;
+  if (r.size - r.offset != components) {
+    if (r.size - r.offset < 8)
+      throw std::runtime_error("Invalid canvas pixel descriptor");
+    Reader descriptor{r.data + r.size - 8, 8};
+    const auto format = descriptor.u32(), space = descriptor.u32();
+    if (format > 1 || space > 1 ||
+        r.size - r.offset != components * (format ? 2 : 1) + 8)
+      throw std::runtime_error("Invalid canvas pixel descriptor");
+    floating = format != 0;
+    source_p3 = space != 0;
+  }
+  auto image = pixels(r, w, h, opaque, floating);
+  if (r.offset < r.size) {
+    r.u32();
+    r.u32();
+  }
+  return source_p3 == target_p3 ? image
+                                : convert_image(std::move(image), source_p3);
 }
 
 bool decode(Host& host,
@@ -1290,7 +1370,9 @@ bool decode(Host& host,
             DisplayListBuilder& target,
             double width,
             double height,
-            bool alpha) {
+            bool alpha,
+            bool display_p3 = false,
+            bool floating = false) {
   if (r.size < 24 || r.u32() != 0x31435643 || r.u32() != 1)
     throw std::runtime_error("Invalid canvas header");
   r.u32();
@@ -1327,7 +1409,13 @@ bool decode(Host& host,
       const auto found = host.images.find(id);
       if (found == host.images.end())
         throw std::runtime_error("Unknown canvas image");
-      return found->second;
+      auto& registered = found->second;
+      if (registered.display_p3 == display_p3)
+        return registered.raw;
+      if (!registered.other_space)
+        registered.other_space =
+            convert_image(registered.raw, registered.display_p3);
+      return registered.other_space;
     };
     switch (opcode) {
       case 1:
@@ -1473,7 +1561,8 @@ bool decode(Host& host,
         if (opcode == 18) bitmap = image(p.u32());
         else { w = p.u32(); h = p.u32(); }
         const auto src = p.rect(), dst = p.rect();
-        if (opcode == 48) bitmap = pixels(p, w, h, false);
+        if (opcode == 48)
+          bitmap = command_pixels(p, w, h, false, display_p3);
         draw(
             b, next, true,
             [&](DisplayListBuilder& canvas, const DlPaint& paint) {
@@ -1486,7 +1575,7 @@ bool decode(Host& host,
       case 19: {
         const auto w = p.u32(), h = p.u32();
         const auto at = p.point();
-        const auto bitmap = pixels(p, w, h, !alpha);
+        const auto bitmap = command_pixels(p, w, h, !alpha, display_p3);
         // Pixel writes ignore the complete drawing state, including clipping.
         while (b.GetSaveCount() > 1)
           b.Restore();
@@ -1675,7 +1764,7 @@ bool decode(Host& host,
     black.setColor(DlColor::kBlack()).setBlendMode(DlBlendMode::kDstOver);
     b.DrawRect(DlRect::MakeLTRB(0, 0, width, height), black);
   }
-  const auto picture = b.Build(/*use_unorm8_layers=*/true);
+  const auto picture = b.Build(/*use_unorm8_layers=*/!floating);
   if (!picture->isUIThreadSafe())
     throw std::runtime_error("Canvas contains an unsafe image");
   target.DrawDisplayList(picture);
@@ -1689,7 +1778,10 @@ std::vector<uint8_t> read_pixels(sk_sp<DisplayList> display_list,
                                  int sx,
                                  int sy,
                                  int sw,
-                                 int sh) {
+                                 int sh,
+                                 bool floating,
+                                 bool output_floating,
+                                 bool premultiplied) {
   struct Result {
     fml::AutoResetWaitableEvent ready;
     std::vector<uint8_t> bytes;
@@ -1702,22 +1794,27 @@ std::vector<uint8_t> read_pixels(sk_sp<DisplayList> display_list,
   fml::TaskRunner::RunNowOrPostTask(
       ui->GetTaskRunners().GetRasterTaskRunner(),
       [result, delegate, impeller, display_list = std::move(display_list),
-       width, height, sx, sy, sw, sh]() {
-        auto finish = [result, sx, sy, sw, sh](
+       width, height, sx, sy, sw, sh, floating, output_floating,
+       premultiplied]() {
+        auto finish = [result, sx, sy, sw, sh, output_floating, premultiplied](
                           sk_sp<SkImage> image,
                           GrDirectContext* context = nullptr) {
           if (!image)
             result->error = "Canvas raster snapshot failed";
           else {
-            result->bytes.resize(size_t(sw) * sh * 4, 0);
-            const auto info = SkImageInfo::Make(sw, sh, kRGBA_8888_SkColorType,
-                                                kUnpremul_SkAlphaType);
+            const size_t stride = output_floating ? 8 : 4;
+            result->bytes.resize(size_t(sw) * sh * stride, 0);
+            const auto info = SkImageInfo::Make(
+                sw, sh,
+                output_floating ? kRGBA_F16_SkColorType
+                                : kRGBA_8888_SkColorType,
+                premultiplied ? kPremul_SkAlphaType : kUnpremul_SkAlphaType);
             const bool overlaps = int64_t(sx) + sw > 0 &&
                                   int64_t(sy) + sh > 0 && sx < image->width() &&
                                   sy < image->height();
             if (overlaps &&
                 !image->readPixels(context, info, result->bytes.data(),
-                                   size_t(sw) * 4, sx, sy))
+                                   size_t(sw) * stride, sx, sy))
               result->error = "Canvas pixel readback failed";
           }
           result->ready.Signal();
@@ -1730,7 +1827,8 @@ std::vector<uint8_t> read_pixels(sk_sp<DisplayList> display_list,
         if (impeller) {
           const auto texture = delegate->MakeImpellerSnapshotSync(
               display_list, DlISize(width, height),
-              SnapshotPixelFormat::kRGBA8);
+              floating ? SnapshotPixelFormat::kRGBA16Float
+                       : SnapshotPixelFormat::kRGBA8);
           const auto aiks = delegate->GetAiksContext();
           if (!texture || !aiks) {
             finish(nullptr);
@@ -1805,6 +1903,13 @@ Dart_Handle field(Dart_Handle list, intptr_t index) {
   return value;
 }
 
+intptr_t list_length(Dart_Handle list) {
+  intptr_t count = 0;
+  if (Dart_IsError(Dart_ListLength(list, &count)))
+    throw std::runtime_error("Invalid canvas option list");
+  return count;
+}
+
 Dart_Handle bytes_result(const std::vector<uint8_t>& data) {
   auto result = Dart_NewTypedData(Dart_TypedData_kUint8, data.size());
   if (Dart_IsError(result))
@@ -1814,6 +1919,41 @@ Dart_Handle bytes_result(const std::vector<uint8_t>& data) {
     std::memcpy(const_cast<uint8_t*>(output.data), data.data(), data.size());
   }
   return result;
+}
+
+Dart_Handle read_picture(Dart_Handle value, Dart_Handle options) {
+  auto* picture = static_cast<Picture*>(wrapped(value, "Picture"));
+  auto display_list = picture->display_list();
+  if (!display_list)
+    throw std::runtime_error("Canvas picture is disposed");
+  const auto count = list_length(options);
+  if (count < 6 || count > 9)
+    throw std::runtime_error("Invalid canvas read options");
+  const auto floating = count >= 7 ? integer(field(options, 6)) : 0;
+  const auto output_floating =
+      count >= 8 ? integer(field(options, 7)) : floating;
+  const auto premultiplied = count >= 9 ? integer(field(options, 8)) : 0;
+  if (floating > 1 || output_floating > 1 || premultiplied > 1)
+    throw std::runtime_error("Invalid canvas read pixel format");
+  if ((floating || output_floating) &&
+      !UIDartState::Current()->IsImpellerEnabled())
+    throw std::runtime_error("Float16 canvas readback requires Impeller");
+  const auto width = integer(field(options, 0)),
+             height = integer(field(options, 1));
+  int64_t sx = 0, sy = 0;
+  if (Dart_IsError(Dart_IntegerToInt64(field(options, 2), &sx)) ||
+      Dart_IsError(Dart_IntegerToInt64(field(options, 3), &sy)) ||
+      sx < INT_MIN || sx > INT_MAX || sy < INT_MIN || sy > INT_MAX)
+    throw std::runtime_error("Invalid canvas pixel origin");
+  const auto sw = integer(field(options, 4)), sh = integer(field(options, 5));
+  const size_t stride = output_floating ? 8 : 4;
+  if (width == 0 || height == 0 || width > INT_MAX || height > INT_MAX ||
+      sw == 0 || sh == 0 || sw > INT_MAX / stride || sh > INT_MAX ||
+      sw * sh > INT_MAX / stride)
+    throw std::runtime_error("Invalid canvas pixel dimensions");
+  return bytes_result(read_pixels(std::move(display_list), width, height, sx,
+                                  sy, sw, sh, floating != 0,
+                                  output_floating != 0, premultiplied != 0));
 }
 
 Dart_Handle encode_bitmap(Dart_Handle pixels, Dart_Handle options) {
@@ -1877,8 +2017,42 @@ Dart_Handle decode_bitmap(Dart_Handle input, Dart_Handle options) {
   auto codec = SkCodec::MakeFromData(std::move(encoded));
   if (!codec) throw std::runtime_error("The source image could not be decoded");
   const auto dimensions = codec->dimensions();
+  const auto source_info = codec->getInfo();
+  const auto option_count = list_length(options);
+  if (option_count != 3 && option_count != 4)
+    throw std::runtime_error("Invalid bitmap decode options");
+  const auto preserve_option =
+      option_count == 4 ? integer(field(options, 3)) : 0;
+  if (preserve_option > 1)
+    throw std::runtime_error("Invalid bitmap decode format");
+  const bool preserve = preserve_option != 0;
+  const auto p3_space =
+      SkColorSpace::MakeRGB(SkNamedTransferFn::kSRGB, SkNamedGamut::kDisplayP3);
+  bool display_p3 = false;
+  if (preserve && convert && source_info.colorSpace()) {
+    skcms_Matrix3x3 source_matrix, p3_matrix;
+    if (source_info.colorSpace()->toXYZD50(&source_matrix) &&
+        p3_space->toXYZD50(&p3_matrix)) {
+      display_p3 = true;
+      for (int row = 0; row < 3; row++)
+        for (int col = 0; col < 3; col++)
+          display_p3 &= std::abs(source_matrix.vals[row][col] -
+                                 p3_matrix.vals[row][col]) < 0.002f;
+    }
+  }
+  const bool floating =
+      preserve && (codec->hasHighBitDepthEncodedData() ||
+                   SkColorTypeMaxBitsPerChannel(source_info.colorType()) > 8 ||
+                   (convert && source_info.colorSpace() &&
+                    !source_info.colorSpace()->isSRGB() && !display_p3));
   auto info = bitmap_info(dimensions.width(), dimensions.height(), premultiplied);
-  if (convert) info = info.makeColorSpace(SkColorSpace::MakeSRGB());
+  if (floating)
+    info = info.makeColorType(kRGBA_F16_SkColorType);
+  if (info.computeMinByteSize() > INT_MAX)
+    throw std::runtime_error("Decoded image is too large");
+  if (convert)
+    info =
+        info.makeColorSpace(display_p3 ? p3_space : SkColorSpace::MakeSRGB());
   std::vector<uint8_t> pixels(info.computeMinByteSize());
   if (codec->getPixels(info, pixels.data(), info.minRowBytes()) != SkCodec::kSuccess)
     throw std::runtime_error("The source image could not be decoded");
@@ -1894,10 +2068,18 @@ Dart_Handle decode_bitmap(Dart_Handle input, Dart_Handle options) {
     info = output_info;
     pixels = std::move(output);
   }
-  auto result = Dart_NewList(3);
+  auto result = Dart_NewList(preserve ? 5 : 3);
   Dart_ListSetAt(result, 0, bytes_result(pixels));
   Dart_ListSetAt(result, 1, Dart_NewInteger(info.width()));
   Dart_ListSetAt(result, 2, Dart_NewInteger(info.height()));
+  if (preserve) {
+    Dart_ListSetAt(
+        result, 3,
+        Dart_NewStringFromCString(display_p3 ? "display-p3" : "srgb"));
+    Dart_ListSetAt(
+        result, 4,
+        Dart_NewStringFromCString(floating ? "rgba-float16" : "rgba-unorm8"));
+  }
   return result;
 }
 
@@ -1993,22 +2175,39 @@ flax_canvas_dispatch(uint64_t token,
       return transform_bitmap(a, b);
     if (!UIDartState::Current())
       throw std::runtime_error("Canvas requires the Flutter UI isolate");
+    if (operation == 18)
+      return Dart_NewBoolean(UIDartState::Current()->IsImpellerEnabled());
     if (operation == 13) {
       auto* picture = static_cast<Picture*>(wrapped(a, "Picture"));
       auto display_list = picture->display_list();
       if (!display_list)
         throw std::runtime_error("Canvas picture is disposed");
       const auto width = integer(field(b, 0)), height = integer(field(b, 1));
-      if (width == 0 || height == 0 || width > INT_MAX / 4 ||
-          height > INT_MAX || width * height > INT_MAX / 4)
-        throw std::runtime_error("Invalid canvas snapshot dimensions");
+      intptr_t option_count = 0;
+      if (Dart_IsError(Dart_ListLength(b, &option_count)) || option_count < 2 || option_count > 4)
+        throw std::runtime_error("Invalid canvas snapshot options");
+      const auto floating = option_count > 2 ? integer(field(b, 2)) : 0;
+      const auto conversion = option_count > 3 ? integer(field(b, 3)) : 0;
+      if (floating > 1 || conversion > 2)
+        throw std::runtime_error("Invalid canvas snapshot format");
       auto* ui = UIDartState::Current();
+      if ((floating || conversion) && !ui->IsImpellerEnabled())
+        throw std::runtime_error("Wide-gamut Canvas requires Impeller");
+      const auto format = conversion == 1
+          ? (floating ? SnapshotPixelFormat::kRGBA16FloatP3ToSRGB : SnapshotPixelFormat::kRGBA8P3ToSRGB)
+          : conversion == 2
+          ? (floating ? SnapshotPixelFormat::kRGBA16FloatSRGBToP3 : SnapshotPixelFormat::kRGBA8SRGBToP3)
+          : (floating ? SnapshotPixelFormat::kRGBA16Float : SnapshotPixelFormat::kRGBA8);
+      const size_t stride = floating || conversion ? 8 : 4;
+      if (width == 0 || height == 0 || width > INT_MAX / stride ||
+          height > INT_MAX || width * height > INT_MAX / stride)
+        throw std::runtime_error("Invalid canvas snapshot dimensions");
       sk_sp<DlImage> snapshot;
 #if IMPELLER_SUPPORTS_RENDERING
       if (ui->IsImpellerEnabled())
         snapshot = DlDeferredImageGPUImpeller::Make(
             std::move(display_list), DlISize(width, height),
-            SnapshotPixelFormat::kRGBA8, ui->GetSnapshotDelegate(),
+            format, ui->GetSnapshotDelegate(),
             ui->GetTaskRunners().GetRasterTaskRunner());
 #endif
 #if !SLIMPELLER
@@ -2062,6 +2261,13 @@ flax_canvas_dispatch(uint64_t token,
         const auto id = integer(field(a, 0));
         const auto width = integer(field(a, 1)), height = integer(field(a, 2));
         const auto alpha = integer(field(a, 3)) != 0;
+        const auto count = list_length(a);
+        if (count != 5 && count != 6 && count != 7)
+          throw std::runtime_error("Invalid canvas surface descriptor");
+        const auto p3 = count >= 6 ? integer(field(a, 5)) : 0;
+        const auto floating = count == 7 ? integer(field(a, 6)) : 0;
+        if (p3 > 1 || floating > 1)
+          throw std::runtime_error("Invalid canvas color format");
         // Refresh the Session's public fallback cache before decoding. No Dart
         // handle is retained, and bytes are not pinned during this lookup.
         host->fonts = font_collection(field(a, 4));
@@ -2073,7 +2279,8 @@ flax_canvas_dispatch(uint64_t token,
         {
           Bytes bytes(b);
           cleared = decode(*host, surface, {bytes.data, size_t(bytes.size)},
-                           *target->builder(), width, height, alpha);
+                           *target->builder(), width, height, alpha, p3 != 0,
+                           floating != 0);
         }
         return Dart_NewBoolean(cleared);
       }
@@ -2086,8 +2293,12 @@ flax_canvas_dispatch(uint64_t token,
         const auto source = shader->shader(DlImageSampling::kLinear);
         if (!source || !source->asImage())
           throw std::runtime_error("Invalid canvas image");
-        host->images[id] =
-            sk_ref_sp(const_cast<DlImage*>(source->asImage()->image().get()));
+        const auto p3 = Dart_IsNull(c) ? 0 : integer(c);
+        if (p3 > 1)
+          throw std::runtime_error("Invalid canvas image color space");
+        host->images[id] = RegisteredImage{
+            sk_ref_sp(const_cast<DlImage*>(source->asImage()->image().get())),
+            p3 != 0, nullptr};
         return Dart_Null();
       }
       case 5:
@@ -2193,25 +2404,8 @@ flax_canvas_dispatch(uint64_t token,
         }
         return Dart_NewBoolean(hit);
       }
-      case 12: {
-        auto* picture = static_cast<Picture*>(wrapped(a, "Picture"));
-        auto display_list = picture->display_list();
-        if (!display_list)
-          throw std::runtime_error("Canvas picture is disposed");
-        const int width = integer(field(b, 0)), height = integer(field(b, 1));
-        int64_t sx, sy;
-        if (Dart_IsError(Dart_IntegerToInt64(field(b, 2), &sx)) ||
-            Dart_IsError(Dart_IntegerToInt64(field(b, 3), &sy)) ||
-            sx < INT_MIN || sx > INT_MAX || sy < INT_MIN || sy > INT_MAX)
-          throw std::runtime_error("Invalid canvas pixel origin");
-        const auto sw = integer(field(b, 4)), sh = integer(field(b, 5));
-        if (width <= 0 || height <= 0 || sw == 0 || sh == 0 ||
-            sw > INT_MAX / 4 || sh > INT_MAX || sw * sh > INT_MAX / 4)
-          throw std::runtime_error("Invalid canvas pixel dimensions");
-        const auto data =
-            read_pixels(std::move(display_list), width, height, sx, sy, sw, sh);
-        return bytes_result(data);
-      }
+      case 12:
+        return read_picture(a, b);
       case 8:
         host->surfaces.erase(integer(a));
         return Dart_Null();
@@ -2233,7 +2427,7 @@ flax_canvas_dispatch(uint64_t token,
 // Shared codecs and ImageBitmap storage do not require a Canvas 2D host.
 extern "C" __attribute__((visibility("default"))) uint32_t
 flax_image_version() {
-  return 1;
+  return FLAX_ENGINE_IMAGES_VERSION;
 }
 extern "C" __attribute__((visibility("default"))) Dart_Handle
 flax_image_dispatch(uint32_t operation,
@@ -2242,23 +2436,50 @@ flax_image_dispatch(uint32_t operation,
                     Dart_Handle c) {
   using namespace flax::canvas;
   try {
-    if (operation == 0 && integer(field(b, 2)) != 0)
+    if (operation == 0 && integer(field(b, 2)) != 0) {
+      const auto count = list_length(b);
+      if (count != 4 && count != 7)
+        throw std::runtime_error("Invalid image encoding descriptor");
+      if (count == 7 &&
+          (integer(field(b, 4)) != 0 || integer(field(b, 5)) != 0 ||
+           integer(field(b, 6)) != 0))
+        throw std::runtime_error(
+            "JPEG/WebP exports require straight sRGB RGBA8 pixels");
       return flax_canvas_dispatch(0, 14, a, b, c);
+    }
+    if (operation == 5)
+      return flax_canvas_dispatch(0, 13, a, b, c);
     if (operation == 1)
       return flax_canvas_dispatch(0, 16, a, b, c);
     if (operation == 2)
       return flax_canvas_dispatch(0, 17, a, b, c);
     if (operation == 0) {
       const auto width = integer(field(b, 0)), height = integer(field(b, 1));
-      const auto info = bitmap_info(width, height, false);
+      const auto count = list_length(b);
+      if (count != 4 && count != 7)
+        throw std::runtime_error("Invalid image encoding descriptor");
+      const auto p3 = count == 7 ? integer(field(b, 4)) : 0;
+      const auto floating = count == 7 ? integer(field(b, 5)) : 0;
+      const auto premultiplied = count == 7 ? integer(field(b, 6)) : 0;
+      if (p3 > 1 || floating > 1 || premultiplied > 1)
+        throw std::runtime_error("Invalid image pixel format");
+      auto info = bitmap_info(width, height, premultiplied != 0)
+                      .makeColorType(floating ? kRGBA_F16_SkColorType
+                                              : kRGBA_8888_SkColorType)
+                      .makeColorSpace(
+                          p3 ? SkColorSpace::MakeRGB(SkNamedTransferFn::kSRGB,
+                                                     SkNamedGamut::kDisplayP3)
+                             : SkColorSpace::MakeSRGB());
+      if (info.computeMinByteSize() > INT_MAX)
+        throw std::runtime_error("Image encoding dimensions are too large");
       std::vector<uint8_t> encoded;
       {
         Bytes bytes(a);
-        if (bytes.size != intptr_t(width * height * 4))
+        if (bytes.size != intptr_t(info.computeMinByteSize()))
           throw std::runtime_error("Invalid PNG pixels");
         SkDynamicMemoryWStream stream;
-        if (!SkPngEncoder::Encode(&stream,
-                                  SkPixmap(info, bytes.data, width * 4), {}))
+        if (!SkPngEncoder::Encode(
+                &stream, SkPixmap(info, bytes.data, info.minRowBytes()), {}))
           throw std::runtime_error("PNG encoding failed");
         auto data = stream.detachAsData();
         encoded.assign(data->bytes(), data->bytes() + data->size());
@@ -2267,36 +2488,33 @@ flax_image_dispatch(uint32_t operation,
     }
     if (!UIDartState::Current())
       throw std::runtime_error("Image storage requires the Flutter UI isolate");
-    if (operation == 4) {
-      auto* picture = static_cast<Picture*>(wrapped(a, "Picture"));
-      auto display_list = picture->display_list();
-      if (!display_list)
-        throw std::runtime_error("Canvas picture is disposed");
-      const int width = integer(field(b, 0)), height = integer(field(b, 1));
-      int64_t sx, sy;
-      if (Dart_IsError(Dart_IntegerToInt64(field(b, 2), &sx)) ||
-          Dart_IsError(Dart_IntegerToInt64(field(b, 3), &sy)) || sx < INT_MIN ||
-          sx > INT_MAX || sy < INT_MIN || sy > INT_MAX)
-        throw std::runtime_error("Invalid canvas pixel origin");
-      const auto sw = integer(field(b, 4)), sh = integer(field(b, 5));
-      if (width <= 0 || height <= 0 || sw == 0 || sh == 0 || sw > INT_MAX / 4 ||
-          sh > INT_MAX || sw * sh > INT_MAX / 4)
-        throw std::runtime_error("Invalid canvas pixel dimensions");
-      const auto data =
-          read_pixels(std::move(display_list), width, height, sx, sy, sw, sh);
-      return bytes_result(data);
-    }
+    if (operation == 6)
+      return Dart_NewBoolean(UIDartState::Current()->IsImpellerEnabled());
+    if (operation == 4)
+      return read_picture(a, b);
     if (operation != 3)
       throw std::runtime_error("Unknown shared image operation");
     const auto width = integer(field(b, 0)), height = integer(field(b, 1));
     if (width == 0 || height == 0 || width > INT_MAX / 4 || height > INT_MAX ||
         width * height > INT_MAX / 4)
       throw std::runtime_error("Invalid shared image dimensions");
+    const auto count = list_length(b);
+    if (count != 2 && count != 5)
+      throw std::runtime_error("Invalid image import descriptor");
+    const auto p3 = count == 5 ? integer(field(b, 2)) : 0;
+    const auto floating = count == 5 ? integer(field(b, 3)) : 0;
+    const auto premultiplied = count == 5 ? integer(field(b, 4)) : 0;
+    if (p3 > 1 || floating > 1 || premultiplied > 1)
+      throw std::runtime_error("Invalid image pixel format");
+    if ((p3 || floating) && !UIDartState::Current()->IsImpellerEnabled())
+      throw std::runtime_error("Wide-gamut image imports require Impeller");
     sk_sp<DlImage> decoded;
     {
       Bytes bytes(a);
       Reader reader{bytes.data, static_cast<size_t>(bytes.size)};
-      decoded = pixels(reader, width, height, false);
+      decoded = pixels(reader, width, height, false, floating != 0,
+                       premultiplied != 0);
+      reader.done();
     }
     auto image = CanvasImage::Create();
     image->set_image(std::move(decoded));

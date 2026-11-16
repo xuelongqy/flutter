@@ -5,6 +5,7 @@
 #include "flutter/shell/common/snapshot_controller_impeller.h"
 
 #include <algorithm>
+#include <array>
 
 #include "flutter/flow/surface.h"
 #include "flutter/fml/build_config.h"
@@ -14,11 +15,85 @@
 #include "flutter/impeller/display_list/dl_image_impeller.h"
 #include "flutter/impeller/geometry/size.h"
 #include "flutter/shell/common/snapshot_controller.h"
+#include "impeller/entity/canvas_color_space.frag.h"
 #include "impeller/entity/contents/runtime_effect_contents.h"
+#include "impeller/entity/filter_position.vert.h"
+#include "impeller/renderer/pipeline_library.h"
+#include "impeller/renderer/render_pass.h"
+#include "impeller/renderer/vertex_buffer_builder.h"
 
 namespace flutter {
 
 namespace {
+
+std::shared_ptr<impeller::Texture> ProjectCanvasTexture(
+    const std::shared_ptr<impeller::Texture>& input,
+    const impeller::AiksContext& aiks,
+    float direction) {
+  using Pipeline =
+      impeller::RenderPipelineHandle<impeller::FilterPositionVertexShader,
+                                     impeller::CanvasColorSpaceFragmentShader>;
+  using VS = Pipeline::VertexShader;
+  using FS = Pipeline::FragmentShader;
+  const auto& renderer = aiks.GetContentContext();
+  const auto context = aiks.GetContext();
+  const auto command_buffer = context->CreateCommandBuffer();
+  if (!command_buffer)
+    return nullptr;
+  const auto previous = renderer.GetSubpassPixelFormat();
+  renderer.SetSubpassPixelFormat(impeller::PixelFormat::kR16G16B16A16Float);
+  fml::ScopedCleanupClosure restore_format(
+      [&] { renderer.SetSubpassPixelFormat(previous); });
+  auto result = renderer.MakeSubpass(
+      "Canvas color-space projection", input->GetSize(), command_buffer,
+      [&](const impeller::ContentContext& content, impeller::RenderPass& pass) {
+        auto options = impeller::ContentContextOptions{
+            .sample_count = impeller::SampleCount::kCount1,
+            .blend_mode = impeller::BlendMode::kSrc,
+            .primitive_type = impeller::PrimitiveType::kTriangleStrip,
+            .color_attachment_pixel_format =
+                impeller::PixelFormat::kR16G16B16A16Float,
+            .has_depth_stencil_attachments = false};
+        auto pipeline = content.GetCachedRuntimeEffectPipeline(
+            "flax_canvas_color_space", options, [&]() {
+              auto descriptor =
+                  Pipeline::Builder::MakeDefaultPipelineDescriptor(*context);
+              if (!descriptor)
+                return std::shared_ptr<
+                    impeller::Pipeline<impeller::PipelineDescriptor>>();
+              options.ApplyToPipelineDescriptor(*descriptor);
+              return context->GetPipelineLibrary()
+                  ->GetPipeline(*descriptor, false)
+                  .Get();
+            });
+        if (!pipeline)
+          return false;
+        pass.SetPipeline(pipeline);
+        std::array<VS::PerVertexData, 4> vertices = {
+            VS::PerVertexData{impeller::Point(0, 0)},
+            VS::PerVertexData{impeller::Point(1, 0)},
+            VS::PerVertexData{impeller::Point(0, 1)},
+            VS::PerVertexData{impeller::Point(1, 1)}};
+        auto& data = content.GetTransientsDataBuffer();
+        pass.SetVertexBuffer(impeller::CreateVertexBuffer(vertices, data));
+        VS::FrameInfo frame_info;
+        frame_info.mvp =
+            pass.GetOrthographicTransform() *
+            impeller::Matrix::MakeScale(impeller::Vector2(input->GetSize()));
+        FS::FragInfo frag_info;
+        frag_info.direction = direction;
+        auto sampler = context->GetSamplerLibrary()->GetSampler({});
+        VS::BindFrameInfo(pass, data.EmplaceUniform(frame_info));
+        FS::BindFragInfo(pass, data.EmplaceUniform(frag_info));
+        FS::BindInputTexture(pass, input, sampler);
+        return pass.Draw().ok();
+      },
+      false);
+  if (!result.ok() ||
+      !context->GetCommandQueue()->Submit({command_buffer}).ok())
+    return nullptr;
+  return result.value().GetRenderTargetTexture();
+}
 
 std::shared_ptr<impeller::Texture> DoMakeRasterSnapshot(
     const sk_sp<DisplayList>& display_list,
@@ -50,9 +125,29 @@ std::shared_ptr<impeller::Texture> DoMakeRasterSnapshot(
   }
 
   std::optional<impeller::PixelFormat> impeller_pixel_format;
+  float projection = 0;
   switch (pixel_format) {
     case SnapshotPixelFormat::kDontCare:
       impeller_pixel_format = std::nullopt;
+      break;
+    case SnapshotPixelFormat::kRGBA8P3ToSRGB:
+      projection = 1;
+      impeller_pixel_format = impeller::PixelFormat::kR8G8B8A8UNormInt;
+      break;
+    case SnapshotPixelFormat::kRGBA16FloatP3ToSRGB:
+      projection = 1;
+      impeller_pixel_format = impeller::PixelFormat::kR16G16B16A16Float;
+      break;
+    case SnapshotPixelFormat::kRGBA8SRGBToP3:
+      projection = 2;
+      impeller_pixel_format = impeller::PixelFormat::kR8G8B8A8UNormInt;
+      break;
+    case SnapshotPixelFormat::kRGBA16FloatSRGBToP3:
+      projection = 2;
+      impeller_pixel_format = impeller::PixelFormat::kR16G16B16A16Float;
+      break;
+    case SnapshotPixelFormat::kRGBA16Float:
+      impeller_pixel_format = impeller::PixelFormat::kR16G16B16A16Float;
       break;
     case SnapshotPixelFormat::kRGBA8:
       impeller_pixel_format = impeller::PixelFormat::kR8G8B8A8UNormInt;
@@ -65,28 +160,34 @@ std::shared_ptr<impeller::Texture> DoMakeRasterSnapshot(
       break;
   }
 
-  // A Canvas unorm8 snapshot includes its filter and save-layer intermediates.
+  // The complete logical canvas, including intermediate layers, uses its
+  // storage format.
   const auto gpu_context = context->GetContext();
   const auto previous_format =
       gpu_context->GetCapabilities()->GetDefaultColorFormat();
+  const bool canvas_format =
+      pixel_format == SnapshotPixelFormat::kRGBA8 ||
+      pixel_format == SnapshotPixelFormat::kRGBA16Float || projection != 0;
   const bool changed_format =
-      pixel_format == SnapshotPixelFormat::kRGBA8 &&
-      previous_format != impeller::PixelFormat::kR8G8B8A8UNormInt &&
-      gpu_context->UpdateOffscreenLayerPixelFormat(
-          impeller::PixelFormat::kR8G8B8A8UNormInt);
+      canvas_format && previous_format != *impeller_pixel_format &&
+      gpu_context->UpdateOffscreenLayerPixelFormat(*impeller_pixel_format);
   fml::ScopedCleanupClosure restore_format([&] {
     if (changed_format)
       gpu_context->UpdateOffscreenLayerPixelFormat(previous_format);
   });
-  if (pixel_format == SnapshotPixelFormat::kRGBA8 && !changed_format &&
-      previous_format != impeller::PixelFormat::kR8G8B8A8UNormInt &&
-      previous_format != impeller::PixelFormat::kB8G8R8A8UNormInt)
+  if (canvas_format && !changed_format &&
+      previous_format != *impeller_pixel_format &&
+      !(impeller_pixel_format == impeller::PixelFormat::kR8G8B8A8UNormInt &&
+        previous_format == impeller::PixelFormat::kB8G8R8A8UNormInt))
     return nullptr;
 
-  return impeller::DisplayListToTexture(
+  auto texture = impeller::DisplayListToTexture(
       display_list, render_target_size, *context,
       /*reset_host_buffer=*/false,
       /*generate_mips=*/false, impeller_pixel_format);
+  return texture && projection != 0
+             ? ProjectCanvasTexture(texture, *context, projection)
+             : texture;
 }
 
 std::shared_ptr<impeller::Texture> DoMakeRasterSnapshot(
@@ -210,7 +311,10 @@ SnapshotControllerImpeller::MakeImpellerTextureImage(
 
   impeller::TextureDescriptor desc;
   desc.storage_mode = impeller::StorageMode::kDevicePrivate;
-  desc.format = impeller::PixelFormat::kR8G8B8A8UNormInt;
+  const bool floating = image->colorType() == kRGBA_F16_SkColorType ||
+                        image->colorType() == kRGBA_F16Norm_SkColorType;
+  desc.format = floating ? impeller::PixelFormat::kR16G16B16A16Float
+                         : impeller::PixelFormat::kR8G8B8A8UNormInt;
   desc.size = impeller::ISize(image->width(), image->height());
   desc.mip_count = 1;
 
@@ -219,7 +323,8 @@ SnapshotControllerImpeller::MakeImpellerTextureImage(
     return nullptr;
   }
 
-  size_t byte_size = image->width() * image->height() * 4;
+  const size_t stride = floating ? 8 : 4;
+  size_t byte_size = size_t(image->width()) * image->height() * stride;
   auto buffer = context->GetResourceAllocator()->CreateBuffer(
       impeller::DeviceBufferDescriptor{
           .storage_mode = impeller::StorageMode::kHostVisible,
@@ -235,10 +340,11 @@ SnapshotControllerImpeller::MakeImpellerTextureImage(
     if (!map) {
       return nullptr;
     }
-    SkImageInfo info =
-        SkImageInfo::Make(image->width(), image->height(),
-                          kRGBA_8888_SkColorType, kPremul_SkAlphaType);
-    if (!image->readPixels(info, map, image->width() * 4, 0, 0)) {
+    SkImageInfo info = SkImageInfo::Make(
+        image->width(), image->height(),
+        floating ? kRGBA_F16_SkColorType : kRGBA_8888_SkColorType,
+        kPremul_SkAlphaType);
+    if (!image->readPixels(info, map, image->width() * stride, 0, 0)) {
       return nullptr;
     }
     buffer->Flush(impeller::Range(0, byte_size));

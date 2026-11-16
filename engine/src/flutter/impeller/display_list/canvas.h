@@ -61,6 +61,7 @@ struct CanvasStackEntry {
   Entity::RenderingMode rendering_mode = Entity::RenderingMode::kDirect;
   // Whether all entities in the current save should be skipped.
   bool skipping = false;
+  bool restore_transparent_plus = false;
   // Whether subpass coverage was rounded out to pixel coverage, or if false
   // truncated.
   bool did_round_out = false;
@@ -414,10 +415,13 @@ class Canvas {
       bool reuse_depth = false,
       const std::optional<Matrix>& shape_transform = std::nullopt);
 
+  bool IsFloat16Plus(BlendMode blend);
+
   void AddRenderEntityToCurrentPass(
       Entity& entity,
       bool reuse_depth = false,
-      const Geometry* sparse_stroke_geometry = nullptr);
+      const Geometry* sparse_stroke_geometry = nullptr,
+      std::shared_ptr<Contents> plus_coverage = nullptr);
 
   /// Returns true if this operation is consistent with a DrawShadow-like
   /// operation.

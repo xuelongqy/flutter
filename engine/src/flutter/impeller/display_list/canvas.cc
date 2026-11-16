@@ -31,6 +31,7 @@
 #include "impeller/display_list/image_filter.h"
 #include "impeller/display_list/skia_conversions.h"
 #include "impeller/entity/contents/atlas_contents.h"
+#include "impeller/entity/contents/canvas_plus_contents.h"
 #include "impeller/entity/contents/circle_contents.h"
 #include "impeller/entity/contents/clip_contents.h"
 #include "impeller/entity/contents/color_source_contents.h"
@@ -1419,7 +1420,8 @@ void Canvas::DrawCircle(const Point& center,
     return;
   }
 
-  if (AttemptDrawAntialiasedCircle(center, radius, paint)) {
+  if (!IsFloat16Plus(paint.blend_mode) &&
+      AttemptDrawAntialiasedCircle(center, radius, paint)) {
     return;
   }
 
@@ -1570,6 +1572,9 @@ void Canvas::DrawImageRect(const std::shared_ptr<Texture>& image,
     return;
   }
 
+  if (IsFloat16Plus(paint.blend_mode) && paint.color.IsTransparent()) {
+    return;
+  }
   if (AttemptColorFilterOptimization(image, source, dest, paint, sampler,
                                      src_rect_constraint)) {
     return;
@@ -1597,10 +1602,20 @@ void Canvas::DrawImageRect(const std::shared_ptr<Texture>& image,
   entity.SetBlendMode(paint.blend_mode);
   entity.SetTransform(GetCurrentTransform());
 
+  std::optional<FillRectGeometry> plus_geometry;
+  std::shared_ptr<Contents> plus_coverage;
+  if (IsFloat16Plus(paint.blend_mode) && !paint.image_filter &&
+      !paint.mask_blur_descriptor) {
+    plus_geometry.emplace(dest);
+    auto mask = std::make_shared<SolidColorContents>(&*plus_geometry);
+    mask->SetColor(Color::White());
+    plus_coverage = std::move(mask);
+  }
   if (!paint.mask_blur_descriptor.has_value()) {
     entity.SetContents(
         paint.WithFilters(renderer_, std::move(texture_contents)));
-    AddRenderEntityToCurrentPass(entity);
+    AddRenderEntityToCurrentPass(entity, false, nullptr,
+                                 std::move(plus_coverage));
     return;
   }
 
@@ -1899,8 +1914,14 @@ void Canvas::SaveLayer(const Paint& paint,
            paint.color_filter->modifies_transparent_black())  //
   );
 
+  const auto skip_empty_input = [&] {
+    const bool restore_plus =
+        IsFloat16Plus(paint.blend_mode) && !paint.color.IsTransparent();
+    SkipUntilMatchingRestore(total_content_depth);
+    transform_stack_.back().restore_transparent_plus = restore_plus;
+  };
   if (!maybe_subpass_coverage.has_value()) {
-    return SkipUntilMatchingRestore(total_content_depth);
+    return skip_empty_input();
   }
 
   auto subpass_coverage = maybe_subpass_coverage.value();
@@ -1930,7 +1951,7 @@ void Canvas::SaveLayer(const Paint& paint,
                   std::floor(subpass_coverage.GetLeftTop().y));
   }
   if (subpass_size.IsEmpty()) {
-    return SkipUntilMatchingRestore(total_content_depth);
+    return skip_empty_input();
   }
 
   // When there are scaling filters present, these contents may exceed the
@@ -2119,7 +2140,25 @@ bool Canvas::Restore() {
   current_depth_ = transform_stack_.back().clip_depth;
 
   if (IsSkipping()) {
+    const bool restore_plus = transform_stack_.back().restore_transparent_plus;
     transform_stack_.pop_back();
+    if (restore_plus) {
+      auto domain = GetLocalCoverageLimit();
+      if (domain) {
+        auto plus =
+            std::make_shared<CanvasPlusContents>(nullptr, *domain, true);
+        if (!renderer_.GetDeviceCapabilities().SupportsFramebufferFetch()) {
+          auto destination = FlipBackdrop(GetGlobalPassPosition());
+          if (!destination)
+            return false;
+          plus->SetDestination(std::move(destination));
+        }
+        Entity entity;
+        entity.SetBlendMode(BlendMode::kSrc);
+        entity.SetContents(std::move(plus));
+        AddRenderEntityToCurrentPass(entity);
+      }
+    }
     return true;
   }
 
@@ -2273,15 +2312,16 @@ bool Canvas::Restore() {
 
     // Keep the resolve/quantization boundary. Simple copies can continue in
     // an unused parent; filters must first prepare their dependent passes.
+    const bool float16_plus_layer = IsFloat16Plus(layer_paint.blend_mode);
     const bool continue_in_parent =
-        render_passes_.size() > 1 &&
+        !float16_plus_layer && render_passes_.size() > 1 &&
         renderer_.GetContext()->GetBackendType() ==
             Context::BackendType::kMetal &&
         !layer_paint.image_filter && !layer_paint.color_filter &&
         !layer_paint.invert_colors && !layer_paint.mask_blur_descriptor &&
         layer_paint.blend_mode <= Entity::kLastPipelineBlendMode;
     const bool batch_filter_subpasses =
-        render_passes_.size() > 1 &&
+        !float16_plus_layer && render_passes_.size() > 1 &&
         renderer_.GetContext()->GetBackendType() ==
             Context::BackendType::kMetal &&
         !parent_context->IsActive() && parent_context->GetPassCount() == 0 &&
@@ -2373,7 +2413,27 @@ bool Canvas::Restore() {
       }
     }
 
-    if (element_entity.GetBlendMode() > Entity::kLastPipelineBlendMode) {
+    if (float16_plus_layer && layer_paint.color.IsTransparent()) {
+      should_render = false;
+    }
+    if (float16_plus_layer && should_render) {
+      const auto domain = clip_coverage_stack_.ParentClipCoverage().value_or(
+          Rect::MakeSize(parent_context->GetPassTarget().GetRenderTargetSize())
+              .Shift(global_pass_position));
+      auto plus = std::make_shared<CanvasPlusContents>(
+          element_entity.GetContents(),
+          domain.Shift(-global_pass_position)
+              .TransformBounds(element_entity.GetTransform().Invert()),
+          true);
+      if (!renderer_.GetDeviceCapabilities().SupportsFramebufferFetch()) {
+        auto destination = FlipBackdrop(GetGlobalPassPosition());
+        if (!destination)
+          return false;
+        plus->SetDestination(std::move(destination));
+      }
+      element_entity.SetContents(std::move(plus));
+      element_entity.SetBlendMode(BlendMode::kSrc);
+    } else if (element_entity.GetBlendMode() > Entity::kLastPipelineBlendMode) {
       if (renderer_.GetDeviceCapabilities().SupportsFramebufferFetch()) {
         ApplyFramebufferBlend(element_entity,
                               /*sparse_stroke_geometry=*/nullptr);
@@ -2525,6 +2585,9 @@ void Canvas::DrawTextFrame(const std::shared_ptr<TextFrame>& text_frame,
     }
   }
 
+  if (IsFloat16Plus(paint.blend_mode) && paint.color.IsTransparent()) {
+    return;
+  }
   Entity entity;
   entity.SetClipDepth(GetClipHeight());
   entity.SetBlendMode(paint.blend_mode);
@@ -2539,13 +2602,28 @@ void Canvas::DrawTextFrame(const std::shared_ptr<TextFrame>& text_frame,
 
   entity.SetTransform(GetCurrentTransform().Translate(position));
 
-  if (AttemptBlurredTextOptimization(text_frame, text_contents, entity,
+  if (!IsFloat16Plus(paint.blend_mode) &&
+      AttemptBlurredTextOptimization(text_frame, text_contents, entity,
                                      paint)) {
     return;
   }
 
+  std::shared_ptr<Contents> plus_coverage;
+  if (IsFloat16Plus(paint.blend_mode) && !paint.image_filter &&
+      !paint.mask_blur_descriptor) {
+    auto mask = std::make_shared<TextContents>();
+    mask->SetTextFrame(text_frame);
+    mask->SetPosition(position);
+    mask->SetScreenTransform(GetCurrentTransform());
+    // The atlas key must match FirstPassDispatcher's original paint/stroke.
+    mask->SetTextProperties(paint.color, paint.GetStroke());
+    mask->SetColor(Color::White());
+    mask->SetForceTextColor(true);
+    plus_coverage = std::move(mask);
+  }
   entity.SetContents(paint.WithFilters(renderer_, std::move(text_contents)));
-  AddRenderEntityToCurrentPass(entity, false);
+  AddRenderEntityToCurrentPass(entity, false, nullptr,
+                               std::move(plus_coverage));
 }
 
 void Canvas::AddRenderSDFEntityToCurrentPass(
@@ -2615,6 +2693,17 @@ void Canvas::AddRenderEntityWithFiltersToCurrentPass(
     contents = color_source_contents;
   }
 
+  std::shared_ptr<Contents> plus_coverage;
+  if (IsFloat16Plus(paint.blend_mode)) {
+    if (paint.color.IsTransparent()) {
+      return;
+    }
+    if (!paint.image_filter && !paint.mask_blur_descriptor) {
+      auto mask = std::make_shared<SolidColorContents>(geometry);
+      mask->SetColor(Color::White());
+      plus_coverage = std::move(mask);
+    }
+  }
   if (!paint.color_filter && !paint.invert_colors && !paint.image_filter &&
       !paint.mask_blur_descriptor.has_value()) {
     entity.SetContents(std::move(contents));
@@ -2633,7 +2722,8 @@ void Canvas::AddRenderEntityWithFiltersToCurrentPass(
 #else
     constexpr const Geometry* sparse_stroke_geometry = nullptr;
 #endif
-    AddRenderEntityToCurrentPass(entity, reuse_depth, sparse_stroke_geometry);
+    AddRenderEntityToCurrentPass(entity, reuse_depth, sparse_stroke_geometry,
+                                 std::move(plus_coverage));
     return;
   }
 
@@ -2701,13 +2791,22 @@ void Canvas::AddRenderEntityWithFiltersToCurrentPass(
   }
 
   entity.SetContents(std::move(contents_copy));
-  AddRenderEntityToCurrentPass(entity, reuse_depth);
+  AddRenderEntityToCurrentPass(entity, reuse_depth, nullptr,
+                               std::move(plus_coverage));
+}
+
+bool Canvas::IsFloat16Plus(BlendMode blend) {
+  return blend == BlendMode::kPlus &&
+         renderer_.GetSubpassPixelFormat() != PixelFormat::kR8G8B8A8UNormInt &&
+         render_passes_.back().GetEntityPassTarget()->GetColorFormat() ==
+             PixelFormat::kR16G16B16A16Float;
 }
 
 void Canvas::AddRenderEntityToCurrentPass(
     Entity& entity,
     bool reuse_depth,
-    const Geometry* sparse_stroke_geometry) {
+    const Geometry* sparse_stroke_geometry,
+    std::shared_ptr<Contents> plus_coverage) {
   if (IsSkipping()) {
     return;
   }
@@ -2751,7 +2850,29 @@ void Canvas::AddRenderEntityToCurrentPass(
       << current_depth_ << " <=? " << transform_stack_.back().clip_depth;
   entity.SetClipDepth(current_depth_);
 
-  if (entity.GetBlendMode() > Entity::kLastPipelineBlendMode) {
+  if (IsFloat16Plus(entity.GetBlendMode())) {
+    std::shared_ptr<CanvasPlusContents> plus;
+    if (plus_coverage) {
+      plus = std::make_shared<CanvasPlusContents>(entity.GetContents(),
+                                                  std::move(plus_coverage));
+    } else {
+      auto bounds = entity.GetCoverage();
+      if (!bounds)
+        return;
+      plus = std::make_shared<CanvasPlusContents>(
+          entity.GetContents(),
+          bounds->TransformBounds(entity.GetTransform().Invert()));
+    }
+    if (!renderer_.GetDeviceCapabilities().SupportsFramebufferFetch()) {
+      auto destination =
+          FlipBackdrop(GetGlobalPassPosition(), false, false, true);
+      if (!destination)
+        return;
+      plus->SetDestination(std::move(destination));
+    }
+    entity.SetContents(std::move(plus));
+    entity.SetBlendMode(BlendMode::kSrc);
+  } else if (entity.GetBlendMode() > Entity::kLastPipelineBlendMode) {
     if (renderer_.GetDeviceCapabilities().SupportsFramebufferFetch()) {
       ApplyFramebufferBlend(entity, sparse_stroke_geometry);
     } else {

@@ -12,6 +12,11 @@ enum class SnapshotPixelFormat {
   kRGBA32Float,
   kR32Float,
   kRGBA8,
+  kRGBA16Float,
+  kRGBA8P3ToSRGB,
+  kRGBA16FloatP3ToSRGB,
+  kRGBA8SRGBToP3,
+  kRGBA16FloatSRGBToP3,
 };
 
 }  // namespace flutter
