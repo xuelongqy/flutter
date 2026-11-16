@@ -611,8 +611,13 @@ void JointHeap::Collect(void* peer, Dart_FlaxGCEpoch epoch) {
           heap.certified_collections_.fetch_add(1, std::memory_order_relaxed);
           TRACE_EVENT0("flutter", "FlaxV8CertifiedCollection");
           heap.isolate_->ClearKeptObjects();
+#if defined(V8_EMBEDDER_CONFIRMATION_GC_VERSION) && \
+    V8_EMBEDDER_CONFIRMATION_GC_VERSION >= 2
+          heap.isolate_->CollectGarbageForEmbedderConfirmation();
+#else
           heap.isolate_->MemoryPressureNotification(
               v8::MemoryPressureLevel::kCritical);
+#endif
         }
         if (heap.aborted_)
           heap.GuardAllPeers();
@@ -772,7 +777,12 @@ void JointHeap::ConfirmAtDeadline() {
             cpp_heap, cppgc::EmbedderStackState::kNoHeapPointers);
         isolate_->ClearKeptObjects();
         deadline_major_armed_ = true;
+#if defined(V8_EMBEDDER_CONFIRMATION_GC_VERSION) && \
+    V8_EMBEDDER_CONFIRMATION_GC_VERSION >= 2
+        isolate_->CollectGarbageForEmbedderConfirmation();
+#else
         isolate_->MemoryPressureNotification(v8::MemoryPressureLevel::kCritical);
+#endif
         deadline_major_armed_ = false;
         if (joint_epoch_)
           std::abort();

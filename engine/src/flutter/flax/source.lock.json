@@ -8,13 +8,16 @@
   "v8Revision": "e959d47215186f24e182a0503a52374c96569722",
   "targets": {
     "macos-arm64": {
-      "sdkManifestSha256": "ec103ede166ad7b30ce8d1cab251b4ce4612bc1551ef4d22e221e86eba0199ac",
+      "sdkManifestSha256": "3a230695490814e557b2b2b042ac04d8228458080c5c7c46964ac180d23b0c79",
       "libraries": {
-        "lib/libchrome_zlib.dylib": "343eb7d5685133758ee4a09ded7c4c0680fd4980a7e7abea58a33e5e4088c5e2",
-        "lib/libthird_party_abseil-cpp_absl.dylib": "2482b22c108c2d0e6cb88dfb6d2eb73efca4c04be12e074ea4afe15ebcfcb455",
-        "lib/libv8.dylib": "fb2aff71509c6785a5655a008596781b0f80416dbdee762bcd265afb1dcd62d2",
-        "lib/libv8_libbase.dylib": "b3e08e51b58190a856e2a16ecff016caeb044b0ea32e81d33a65ea620aba9e18",
-        "lib/libv8_libplatform.dylib": "7d5fd5d8273ac8652ab879fe69bc8a4abeaac3a974ea9e7d828e4a8553244343"
+        "lib/libchrome_zlib.dylib": "2ff200482b545a59b61b27c316ead839f5be1da87b882b385afa80937e0711e1",
+        "lib/libthird_party_abseil-cpp_absl.dylib": "346b230db3e5c2899ba051c976b765b58c4d5f9ed785b27048d97e30a35f914b",
+        "lib/libthird_party_partition_alloc_src_partition_alloc_allocator_base.dylib": "b57f7e2658c0b05e7f56e4bea04eef9440974ad7485416a32206c24550cfdb01",
+        "lib/libthird_party_partition_alloc_src_partition_alloc_allocator_core.dylib": "41c61709e9c910845720cf99e4426f2f54e0cf8a90d3813fffa2cecd58ca6efd",
+        "lib/libthird_party_partition_alloc_src_partition_alloc_allocator_shim.dylib": "654d803f04ffac68061fb63f80b35ede668f58895d3bf021a0b88700e8b074c7",
+        "lib/libv8.dylib": "73bf958acbfbd225534670a42d8ba6c73c780049a02ad0b8eab96913dade6549",
+        "lib/libv8_libbase.dylib": "c8b6caaf8b79ea83efa5e014a1906515a415887e2af4353aa3dc01fb32c83921",
+        "lib/libv8_libplatform.dylib": "4f356affba748349bcf34e8f59acf587d286ad151caf3453ab56ab92ff2dd2f4"
       }
     },
     "android-arm64": {

@@ -1,0 +1,162 @@
+diff --git a/include/v8-isolate.h b/include/v8-isolate.h
+index 50c87b78de5e9f15a24a48008a3301b0c0e4a66a..cf05bfc76bad0ab02a75652d46432e93f2635979 100644
+--- a/include/v8-isolate.h
++++ b/include/v8-isolate.h
+@@ -5,6 +5,9 @@
+ #ifndef INCLUDE_V8_ISOLATE_H_
+ #define INCLUDE_V8_ISOLATE_H_
+ 
++// Maintained SDK capability; requires matching headers and libraries.
++#define V8_EMBEDDER_CONFIRMATION_GC_VERSION 2
++
+ #include <stddef.h>
+ #include <stdint.h>
+ 
+@@ -862,6 +865,27 @@ class V8_EXPORT Isolate {
+    */
+   void MemoryPressureNotification(MemoryPressureLevel level);
+ 
++  /**
++   * Runs an initial memory-reducing full collection for an embedder
++   * confirmation, completes V8/CppGC/ArrayBuffer sweeping, and releases pooled
++   * chunks. Clears memory-pressure caches and optionally follows up according
++   * to accounted V8 heap slack, preserving the memory-pressure slow-pass
++   * incremental path. Normal GC callbacks and weak processing apply.
++   *
++   * The owner must hold a Locker, enter this isolate, and leave all Contexts
++   * and JavaScript jobs. Native stack pointers are excluded from tracing;
++   * live values must have ordinary V8 handles or traced embedder roots.
++   * Heap slack is a memory-reduction heuristic, not a liveness certificate.
++   */
++  void CollectGarbageForEmbedderConfirmation();
++
++  /**
++   * Completes ordinary V8/CppGC/ArrayBuffer sweeping and releases this
++   * isolate's pooled chunks without initiating another collection.
++   * Requires the same owner/Locker/Context preconditions as the method above.
++   */
++  void CompleteGarbageCollectionSweeping();
++
+   /**
+    * This triggers garbage collections until either `allocate` succeeds, or
+    * until v8 gives up and triggers an OOM error.
+diff --git a/src/api/api.cc b/src/api/api.cc
+index 77a358be7dab723ffd3ea93a963a8abb955a04bb..4d24a9da9bf451ca4d22e7c79d2e0f1c96a96cf2 100644
+--- a/src/api/api.cc
++++ b/src/api/api.cc
+@@ -78,6 +78,7 @@
+ #include "src/heap/heap-inl.h"
+ #include "src/heap/heap-layout-inl.h"
+ #include "src/heap/heap-write-barrier.h"
++#include "src/heap/memory-allocator.h"
+ #include "src/heap/safepoint.h"
+ #include "src/heap/visit-object.h"
+ #include "src/init/bootstrapper.h"
+@@ -10883,6 +10884,45 @@ void Isolate::MemoryPressureNotification(MemoryPressureLevel level) {
+   i_isolate->heap()->MemoryPressureNotification(level, on_isolate_thread);
+ }
+ 
++void Isolate::CollectGarbageForEmbedderConfirmation() {
++  constexpr char api_name[] =
++      "v8::Isolate::CollectGarbageForEmbedderConfirmation";
++  if (!Utils::ApiCheck(this == Isolate::TryGetCurrent(), api_name,
++                       "The owning isolate must be entered"))
++    return;
++  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(this);
++  if (!Utils::ApiCheck(i_isolate->thread_manager()->IsLockedByCurrentThread(),
++                       api_name, "The owner must hold a Locker"))
++    return;
++  if (!Utils::ApiCheck(
++          !InContext(), api_name,
++          "Leave all Contexts and JavaScript jobs before collecting"))
++    return;
++  auto* heap = i_isolate->heap();
++  i::EmbedderStackStateScope stack_scope(
++      heap, i::EmbedderStackStateOrigin::kExplicitInvocation,
++      StackState::kNoHeapPointers);
++  heap->CollectGarbageForEmbedderConfirmation();
++}
++
++void Isolate::CompleteGarbageCollectionSweeping() {
++  constexpr char api_name[] = "v8::Isolate::CompleteGarbageCollectionSweeping";
++  if (!Utils::ApiCheck(this == Isolate::TryGetCurrent(), api_name,
++                       "The owning isolate must be entered"))
++    return;
++  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(this);
++  if (!Utils::ApiCheck(i_isolate->thread_manager()->IsLockedByCurrentThread(),
++                       api_name, "The owner must hold a Locker"))
++    return;
++  if (!Utils::ApiCheck(
++          !InContext(), api_name,
++          "Leave all Contexts and JavaScript jobs before sweeping"))
++    return;
++  auto* heap = i_isolate->heap();
++  heap->CompleteSweepingFull(i::CompleteSweepingReason::kMajorGC);
++  heap->memory_allocator()->ReleasePooledChunksImmediately();
++}
++
+ void Isolate::SetBatterySaverMode(bool battery_saver_mode_enabled) {
+   i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(this);
+   i_isolate->set_battery_saver_mode_enabled(battery_saver_mode_enabled);
+diff --git a/src/heap/heap.cc b/src/heap/heap.cc
+index 0cf75de583ce704dafa0748d1398d4c01fc30963..1b0e6a8dc42725738b0a69680a50683e4aa75dd8 100644
+--- a/src/heap/heap.cc
++++ b/src/heap/heap.cc
+@@ -4038,6 +4038,42 @@ void Heap::CheckMemoryPressure() {
+   }
+ }
+ 
++void Heap::CollectGarbageForEmbedderConfirmation() {
++  const size_t kGarbageThresholdInBytes = 8 * MB;
++  const double kGarbageThresholdAsFractionOfTotalMemory = 0.1;
++  const double kMaxMemoryPressurePauseMs = 100;
++  const GarbageCollectionReason gc_reason =
++      GarbageCollectionReason::kMemoryPressure;
++
++  FreeCachesOnMemoryPressure(isolate(), gc_reason);
++  const double start = MonotonicallyIncreasingTimeInMs();
++  CollectAllGarbage(GCFlag::kReduceMemoryFootprint, gc_reason,
++                    kGCCallbackFlagCollectAllAvailableGarbage);
++  CompleteSweepingFull(CompleteSweepingReason::kMajorGC);
++  memory_allocator()->ReleasePooledChunksImmediately();
++  const double end = MonotonicallyIncreasingTimeInMs();
++
++  // Sweeping/accounting can change these independently. Read each once and
++  // avoid unsigned underflow. Residual external bytes are not a liveness proof.
++  const size_t committed = CommittedMemory();
++  const size_t used = SizeOfObjects();
++  const size_t slack = committed > used ? committed - used : 0;
++  if (slack >= kGarbageThresholdInBytes &&
++      slack >= committed * kGarbageThresholdAsFractionOfTotalMemory) {
++    // Include the full first sweep in the stock half-budget decision.
++    if (end - start < kMaxMemoryPressurePauseMs / 2) {
++      CollectAllGarbage(GCFlag::kReduceMemoryFootprint, gc_reason,
++                        kGCCallbackFlagCollectAllAvailableGarbage);
++      CompleteSweepingFull(CompleteSweepingReason::kMajorGC);
++      memory_allocator()->ReleasePooledChunksImmediately();
++    } else {
++      if (v8_flags.incremental_marking && incremental_marking()->IsStopped()) {
++        StartIncrementalMarking(GCFlag::kReduceMemoryFootprint, gc_reason);
++      }
++    }
++  }
++}
++
+ void Heap::CollectGarbageOnMemoryPressure() {
+   const int kGarbageThresholdInBytes = 8 * MB;
+   const double kGarbageThresholdAsFractionOfTotalMemory = 0.1;
+diff --git a/src/heap/heap.h b/src/heap/heap.h
+index 56feaa9d6ff64bd49e1a108a1610479d890502cb..32f5111f0e057e92338ef0061f129b78d7837dbd 100644
+--- a/src/heap/heap.h
++++ b/src/heap/heap.h
+@@ -988,6 +988,10 @@ class Heap final {
+       PerformHeapLimitCheck check_heap_limit_reached = PerformHeapLimitCheck{
+           true});
+ 
++  // Initial full collection and complete sweeping, with the memory-pressure
++  // follow-up policy gated only by accounted V8 heap slack.
++  V8_EXPORT_PRIVATE void CollectGarbageForEmbedderConfirmation();
++
+   // Last hope garbage collection. Will try to free as much memory as possible
+   // with multiple rounds of garbage collection.
+   V8_EXPORT_PRIVATE void CollectAllAvailableGarbage(
