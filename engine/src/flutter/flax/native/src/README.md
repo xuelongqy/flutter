@@ -60,7 +60,7 @@ than a new Message at the reporting helper.
 
 ## One-way joint GC
 
-The collector uses one-way confirmation by default. The initial Pixel 4
+The collector uses one-way confirmation. The initial Pixel 4
 Android arm64 Release/AOT trial is recorded in
 `flax-joint-gc-one-way-20261108-1/TRIAL.md`.
 `../../tools/apply_dart_patch.py` reconstructs the tested Dart VM from the SDK
@@ -79,7 +79,3 @@ owner can run staged joint collection from a safe task outside Dart and JS
 jobs. The fallback forces a JS pass for wrappers whose Dart targets still
 have roots. Aborted passes and requests received during collection queue a
 fresh batch.
-
-The private `flax_experiment_incremental_joint(1)` call acknowledges the
-default policy for existing comparison fixtures. Mode `0` selects the staged
-control before binding bridge peers.

@@ -51,7 +51,6 @@ class JointHeap : public std::enable_shared_from_this<JointHeap> {
   static std::shared_ptr<JointHeap> Current(const v8rt::IsolateConfig& config);
   static void ShutdownCurrent();
   static void NotifyIdleCurrent();
-  static int64_t IncrementalJointExperiment(int32_t op);
   static std::shared_ptr<JointHeap> BeginPreparation();
   static void CheckPreparation();
   void CancelPreparation();
@@ -72,7 +71,7 @@ class JointHeap : public std::enable_shared_from_this<JointHeap> {
   void Release(JointCell* cell) { Remove(cell); }
   void Trace(const JointPeer* peer, cppgc::Visitor* visitor);
   void Request(bool collect);
-  void ScheduleIdle(bool js_changed = true);
+  void ScheduleIdle();
   size_t cell_count() const { return cells_.size(); }
   void TryReserveForegroundGC(bool wakeup_pending);
   void ReleaseForegroundGC();
@@ -114,10 +113,7 @@ class JointHeap : public std::enable_shared_from_this<JointHeap> {
   bool collecting_ = false, aborted_ = false;
   bool force_js_collection_ = false;
   std::atomic<bool> queued_{false}, collect_requested_{false}, closed_{false};
-  bool idle_pending_ = false, dirty_ = false;
-  bool external_gc_pending_ = false;
   bool preparing_ = false;
-  bool one_way_gc_ = true;
   bool incremental_start_latched_ = false;
   std::optional<fml::TimePoint> confirmation_due_;
   std::optional<fml::TimePoint> fallback_due_;
@@ -126,13 +122,6 @@ class JointHeap : public std::enable_shared_from_this<JointHeap> {
   bool joined_dart_request_ = false;
   bool confirming_from_dart_ = false;
   int32_t reserved_isolates_ = 0;
-  int64_t worker_gate_admitted_ = 0, worker_gate_joined_ = 0;
-  int64_t worker_gate_released_ = 0, gate_rejected_ = 0;
-  int64_t worker_gate_total_us_ = 0, worker_gate_max_us_ = 0;
-  std::atomic<int64_t> confirmation_signals_{0}, confirmation_posts_{0};
-  std::atomic<int64_t> incremental_starts_{0}, major_epilogues_{0};
-  std::atomic<int64_t> joined_majors_{0}, major_followups_{0};
-  std::atomic<int64_t> rejected_joins_{0}, certified_collections_{0};
 };
 }  // namespace flax
 #endif  // FLUTTER_FLAX_NATIVE_SRC_JOINT_GC_H_

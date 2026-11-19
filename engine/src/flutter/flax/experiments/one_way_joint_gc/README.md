@@ -22,10 +22,11 @@ python3 engine/src/flutter/flax/tools/build_engine.py \
   --sdk "$V8_ANDROID_SDK" --target android-arm64 --mode release
 ```
 
-In the experimental build, call the private
+The pinned trial builds expose the private
 `flax_experiment_incremental_joint(1)` entry on the owning UI isolate after
-creating the runtime and before starting the workload. A return of `1`
-confirms selection. Mode `0` selects the staged control. The
+runtime creation and before workload startup. A return of `1` confirms
+selection. Mode `0` selects the trial's staged control. The maintained engine
+uses one-way confirmation without a runtime selector. The
 [unlinkJoint fixture](../unlink_joint/README.md) has its own replay recipe.
 
 The Android trial permits at most one additional eligible Dart isolate in the

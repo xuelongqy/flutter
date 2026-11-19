@@ -127,74 +127,8 @@ void JointHeap::NotifyIdleCurrent() {
       heap = it->second.lock();
   }
   // Flutter may retire the last Dart owner without calling the JS bridge.
-  // Check Dart ownership without claiming that the JS heap changed.
-  if (heap && !heap->closed_ && !heap->cells_.empty())
-    heap->ScheduleIdle(false);
-}
-
-int64_t JointHeap::IncrementalJointExperiment(int32_t op) {
-  std::shared_ptr<JointHeap> heap;
-  {
-    std::lock_guard<std::mutex> lock(heaps_mutex);
-    const auto found = heaps.find(Dart_CurrentIsolate());
-    if (found != heaps.end())
-      heap = found->second.lock();
-  }
-  if (!heap || heap->closed_ || std::this_thread::get_id() != heap->owner_)
-    return 0;
-
-  switch (op) {
-    case 0:
-      // Select the staged comparison before binding any peers.
-      if (!heap->one_way_gc_ || heap->preparing_ || heap->collecting_ ||
-          heap->joint_epoch_ || !heap->cells_.empty())
-        return 0;
-      heap->incremental_start_latched_ = false;
-      heap->one_way_gc_ = false;
-      return 1;
-    case 1:
-      return heap->one_way_gc_;
-    case 2:
-      return heap->incremental_starts_.load(std::memory_order_relaxed);
-    case 3:
-      return heap->major_epilogues_.load(std::memory_order_relaxed);
-    case 4:
-      return heap->joined_majors_.load(std::memory_order_relaxed);
-    case 5:
-      return heap->major_followups_.load(std::memory_order_relaxed);
-    case 6:
-      return heap->rejected_joins_.load(std::memory_order_relaxed);
-    case 7:
-      return heap->certified_collections_.load(std::memory_order_relaxed);
-    case 8:
-      return heap->worker_gate_admitted_;
-    case 9:
-      return heap->gate_rejected_;
-    case 10:
-      return heap->worker_gate_joined_;
-    case 11:
-      return heap->worker_gate_total_us_;
-    case 12:
-      return heap->worker_gate_max_us_;
-    case 13:
-      return heap->worker_gate_released_;
-    case 14:
-      if (!heap->one_way_gc_ || heap->collecting_ || heap->joint_epoch_)
-        return 0;
-      Dart_FlaxCollect(false, false);
-      return 1;
-    case 15:
-      return heap->confirmation_signals_.load(std::memory_order_relaxed);
-    case 16:
-      return heap->confirmation_posts_.load(std::memory_order_relaxed);
-    default:
-      return 0;
-  }
-}
-
-extern "C" __attribute__((visibility("default"))) int64_t
-flax_experiment_incremental_joint(int32_t op) {
-  return JointHeap::IncrementalJointExperiment(op);
+  if (heap)
+    heap->ScheduleIdle();
 }
 
 extern "C" int32_t flax_engine_defer_idle_gc_current_isolate() {
@@ -394,39 +328,11 @@ bool JointHeap::UnlinkOwned(const void* session, v8::Local<v8::Object> view) {
   return false;
 }
 
-void JointHeap::ScheduleIdle(bool js_changed) {
+void JointHeap::ScheduleIdle() {
   // Pure preparation has no Dart peers and must not mutate UI-owned idle state.
   if (std::this_thread::get_id() != owner_ || closed_ || cells_.empty())
     return;
-  if (one_way_gc_) {
-    ScheduleConfirmation();
-    return;
-  }
-  dirty_ |= js_changed;
-  if (idle_pending_)
-    return;
-  idle_pending_ = true;
-  // Batch newly registered edges. Idle sessions need no caller-managed gc(),
-  // and an intervening pressure collection consumes the same dirty batch.
-  runner_->PostDelayedTask(
-      [weak = weak_from_this()] {
-        auto heap = weak.lock();
-        if (!heap || heap->closed_)
-          return;
-        heap->idle_pending_ = false;
-        auto state = heap->dart_state_.lock();
-        if (!state || state->IsShuttingDown() || heap->cells_.empty())
-          return;
-        // Pressure requests can still collect between animation frames.
-        if (HasRecentFrame(static_cast<const flutter::UIDartState&>(*state))) {
-          TRACE_EVENT0("flutter", "FlaxDeferFrameGC");
-          heap->ScheduleIdle(false);
-          return;
-        }
-        TRACE_EVENT0("flutter", "FlaxRequestIdleGC");
-        heap->Request(true);
-      },
-      fml::TimeDelta::FromMilliseconds(1000));
+  ScheduleConfirmation();
 }
 
 void JointHeap::Remove(JointCell* cell) {
@@ -447,7 +353,7 @@ void JointHeap::Remove(JointCell* cell) {
   if (cell->cleanup)
     cell->cleanup(cell->cleanup_data);
   cells_.erase(cell);
-  if (cells_.empty() && one_way_gc_) {
+  if (cells_.empty()) {
     ResetConfirmation();
     collect_requested_ = false;
   }
@@ -511,7 +417,6 @@ bool JointHeap::Checkpoint(
   // use the current CppGC visitor; neither collector's visitor is retained.
   if (!active) {
     aborted_ = true;
-    dirty_ = true;
     GuardAllPeers();
     return false;
   }
@@ -532,7 +437,20 @@ void JointHeap::Collect(void* peer, Dart_FlaxGCEpoch epoch) {
   if (std::this_thread::get_id() != heap.owner_ || heap.collecting_ ||
       heap.joint_epoch_)
     std::abort();
-  heap.external_gc_pending_ = false;
+  if (!heap.confirming_from_dart_) {
+    std::vector<Dart_WeakPersistentHandle> guards;
+    guards.reserve(heap.cells_.size());
+    for (const auto& [cell, owned] : heap.cells_) {
+      if (cell->target)
+        guards.push_back(cell->target);
+    }
+    // JS can still reach these Dart targets. Ordinary Dart tracing from the
+    // targets also preserves any origins they reach.
+    Dart_FlaxGCCheckpoint(epoch, guards.data(), guards.size(), nullptr,
+                          nullptr, nullptr);
+    heap.Request(true);
+    return;
+  }
   heap.collecting_ = true;
   heap.aborted_ = false;
   heap.joint_epoch_ = epoch;
@@ -606,9 +524,7 @@ void JointHeap::Collect(void* peer, Dart_FlaxGCEpoch epoch) {
         for (auto& [cell, owned] : heap.cells_)
           cell->root.Clear();
         heap.RestoreRoots();
-        heap.dirty_ = false;
         {
-          heap.certified_collections_.fetch_add(1, std::memory_order_relaxed);
           TRACE_EVENT0("flutter", "FlaxV8CertifiedCollection");
           heap.isolate_->ClearKeptObjects();
 #if defined(V8_EMBEDDER_CONFIRMATION_GC_VERSION) && \
@@ -633,8 +549,8 @@ void JointHeap::Collect(void* peer, Dart_FlaxGCEpoch epoch) {
   }
   if (heap.aborted_)
     heap.Request(true);
-  else if (heap.confirming_from_dart_)
-    heap.GuardAllPeers();  // Resume one-way collection with surviving peers guarded.
+  else
+    heap.GuardAllPeers();
   heap.force_js_collection_ = false;
   heap.joint_epoch_ = 0;
   heap.collecting_ = false;
@@ -667,31 +583,22 @@ void JointHeap::Trace(const JointPeer* peer, cppgc::Visitor* visitor) {
 }
 
 void JointHeap::TryReserveForegroundGC(bool wakeup_pending) {
-  if (std::this_thread::get_id() != owner_ || !one_way_gc_ ||
-      !confirmation_due_ ||
-      (!incremental_start_latched_ && !wakeup_pending) || reserved_isolates_ ||
-      preparing_ || closed_ || collecting_ || joint_epoch_ || cells_.empty() ||
-      Dart_CurrentIsolate() != dart_isolate_ || v8::Locker::IsLocked(isolate_) ||
-      (!collect_requested_ && HasRecentFrame(*flutter::UIDartState::Current()))) {
+  if (std::this_thread::get_id() != owner_ || !confirmation_due_ ||
+      (!incremental_start_latched_ && !wakeup_pending) ||
+      reserved_isolates_ || preparing_ || closed_ || collecting_ ||
+      joint_epoch_ || cells_.empty() ||
+      Dart_CurrentIsolate() != dart_isolate_ ||
+      v8::Locker::IsLocked(isolate_) ||
+      (!collect_requested_ &&
+       HasRecentFrame(*flutter::UIDartState::Current()))) {
     return;
   }
   reserved_isolates_ = Dart_FlaxTryReserveEmbedderGC(this);
-  if (reserved_isolates_ == 0) {
-    ++gate_rejected_;
-  } else if (reserved_isolates_ == 2) {
-    ++worker_gate_admitted_;
-  }
 }
 
 void JointHeap::ReleaseForegroundGC() {
-  const int32_t isolates = std::exchange(reserved_isolates_, 0);
-  if (isolates == 0) return;
-  const int64_t elapsed = Dart_FlaxReleaseEmbedderGCReservation();
-  if (isolates == 2) {
-    ++worker_gate_released_;
-    worker_gate_total_us_ += elapsed;
-    worker_gate_max_us_ = std::max(worker_gate_max_us_, elapsed);
-  }
+  if (std::exchange(reserved_isolates_, 0))
+    Dart_FlaxReleaseEmbedderGCReservation();
 }
 
 void JointHeap::ResetConfirmation() {
@@ -820,12 +727,10 @@ void JointHeap::JsCollectionStarted(v8::Isolate* isolate,
       heap.incremental_start_latched_ = false;
       return;
     }
-    heap.incremental_starts_.fetch_add(1, std::memory_order_relaxed);
     TRACE_EVENT0("flutter", "FlaxIncrementalV8Start");
     if (on_owner) {
       heap.incremental_start_latched_ =
-          heap.one_way_gc_ && !heap.preparing_ &&
-          heap.confirmation_due_ && !heap.closed_ &&
+          !heap.preparing_ && heap.confirmation_due_ && !heap.closed_ &&
           Dart_CurrentIsolate() == heap.dart_isolate_;
     }
     return;
@@ -869,8 +774,6 @@ void JointHeap::JsCollectionStarted(v8::Isolate* isolate,
     heap.joint_epoch_ = Dart_FlaxTryBeginEmbedderGC(&heap);
   }
   if (!heap.joint_epoch_) {
-    if (!deadline)
-      heap.rejected_joins_.fetch_add(1, std::memory_order_relaxed);
     heap.ReleaseForegroundGC();
     return;
   }
@@ -890,89 +793,43 @@ void JointHeap::JsCollectionStarted(v8::Isolate* isolate,
 
 void JointHeap::JsCollected(v8::Isolate* isolate,
                             v8::GCType type,
-                            v8::GCCallbackFlags flags,
+                            v8::GCCallbackFlags,
                             void* peer) {
   auto& heap = *static_cast<JointHeap*>(peer);
-  const bool major = type & v8::kGCTypeMarkSweepCompact;
-  if (major) {
-    heap.major_epilogues_.fetch_add(1, std::memory_order_relaxed);
-    if (std::this_thread::get_id() == heap.owner_) {
-      heap.incremental_start_latched_ = false;
-      if (!heap.collecting_ && heap.joint_epoch_) {
-        const bool natural = InOutermostForegroundPump(isolate);
-        const auto epoch = std::exchange(heap.joint_epoch_, 0);
-        const bool committed = Dart_FlaxFinishEmbedderGC(epoch, !heap.aborted_);
-        // The Worker gate must keep the epoch valid through both weak decisions.
-        if (!committed && !heap.aborted_)
-          std::abort();
-        heap.GuardAllPeers();
-        const bool dart_requested =
-            std::exchange(heap.joined_dart_request_, false);
-        if (committed) {
-          // A natural major can retain conservative roots. Keep a pending Dart
-          // reclamation request until an owner confirmation has completed.
-          if (!natural || !dart_requested)
-            heap.ResetConfirmation();
-          if (natural) {
-            TRACE_EVENT0("flutter", "FlaxIncrementalJointCommit");
-            heap.joined_majors_.fetch_add(1, std::memory_order_relaxed);
-            if (heap.reserved_isolates_ == 2)
-              ++heap.worker_gate_joined_;
-          } else {
-            TRACE_EVENT0("flutter", "FlaxDeadlineJointCommit");
-            heap.certified_collections_.fetch_add(1, std::memory_order_relaxed);
-          }
-        } else if (natural) {
-          heap.rejected_joins_.fetch_add(1, std::memory_order_relaxed);
+  if ((type & v8::kGCTypeMarkSweepCompact) &&
+      std::this_thread::get_id() == heap.owner_) {
+    heap.incremental_start_latched_ = false;
+    if (!heap.collecting_ && heap.joint_epoch_) {
+      const bool natural = InOutermostForegroundPump(isolate);
+      const auto epoch = std::exchange(heap.joint_epoch_, 0);
+      const bool committed = Dart_FlaxFinishEmbedderGC(epoch, !heap.aborted_);
+      // The Worker gate must keep the epoch valid through both weak decisions.
+      if (!committed && !heap.aborted_)
+        std::abort();
+      heap.GuardAllPeers();
+      const bool dart_requested =
+          std::exchange(heap.joined_dart_request_, false);
+      if (committed) {
+        // A natural major can retain conservative roots. Keep a pending Dart
+        // reclamation request until an owner confirmation has completed.
+        if (!natural || !dart_requested)
+          heap.ResetConfirmation();
+        if (natural) {
+          TRACE_EVENT0("flutter", "FlaxIncrementalJointCommit");
+        } else {
+          TRACE_EVENT0("flutter", "FlaxDeadlineJointCommit");
         }
-        heap.ReleaseForegroundGC();
-        if (committed) {
-          heap.Request(natural && dart_requested);
-        } else if (dart_requested) {
-          heap.Request(true);
-        }
+      }
+      heap.ReleaseForegroundGC();
+      if (committed) {
+        heap.Request(natural && dart_requested);
+      } else if (dart_requested) {
+        heap.Request(true);
       }
     }
   }
-  if (heap.collecting_) {
-    if (heap.joint_epoch_ && !heap.aborted_)
-      heap.RestoreRoots();
-    return;
-  }
-  if (heap.one_way_gc_)
-    return;
-  // Minor/incremental/weak-callback phases do not complete JS heap tracing.
-  // Escalating each phase to a full Dart/V8 collection creates a GC feedback
-  // loop.
-  if (major && !heap.cells_.empty()) {
-    heap.major_followups_.fetch_add(1, std::memory_order_relaxed);
-    TRACE_EVENT0("flutter", "FlaxRequestV8GC");
-    const bool external = flags & v8::kGCCallbackFlagCollectAllExternalMemory;
-    const bool urgent =
-        flags & (v8::kGCCallbackFlagForced | v8::kGCCallbackFlagLastResort |
-                 v8::kGCCallbackFlagCollectAllAvailableGarbage);
-    if (!external || urgent) {
-      heap.external_gc_pending_ = false;
-      heap.Request(true);
-    } else if (!heap.external_gc_pending_) {
-      // Transfers repeatedly charge existing BackingStores as external memory.
-      // Merge their Dart follow-ups for 8 ms; V8 GC and Dart pressure stay
-      // immediate.
-      heap.external_gc_pending_ = true;
-      heap.runner_->PostDelayedTask(
-          [weak = heap.weak_from_this()] {
-            auto heap = weak.lock();
-            if (!heap || !heap->external_gc_pending_)
-              return;
-            heap->external_gc_pending_ = false;
-            if (!heap->closed_ && !heap->cells_.empty())
-              heap->Request(true);
-          },
-          fml::TimeDelta::FromMilliseconds(8));
-    }
-  } else {
-    TRACE_EVENT0("flutter", "FlaxV8IntermediateGC");
-  }
+  if (heap.collecting_ && heap.joint_epoch_ && !heap.aborted_)
+    heap.RestoreRoots();
 }
 
 void JointHeap::RequestFromDart(void* peer) {
@@ -983,15 +840,10 @@ void JointHeap::RequestFromDart(void* peer) {
 void JointHeap::Request(bool collect) {
   if (closed_)
     return;
-  if (collect) {
-    confirmation_signals_.fetch_add(1, std::memory_order_relaxed);
-    if (collect_requested_.exchange(true))
-      return;
-  }
+  if (collect && collect_requested_.exchange(true))
+    return;
   if (queued_.exchange(true))
     return;
-  if (collect)
-    confirmation_posts_.fetch_add(1, std::memory_order_relaxed);
   // Always post: a GC callback must never reenter Dart or execute application
   // code.
   runner_->PostTask([weak = weak_from_this()] {
@@ -1004,19 +856,10 @@ void JointHeap::Request(bool collect) {
     heap->queued_ = false;
     tonic::DartIsolateScope entered(state->isolate());
     Dart_EnterScope();
-    if (heap->one_way_gc_) {
-      if (heap->cells_.empty()) {
-        heap->collect_requested_ = false;
-      } else if (heap->collect_requested_) {
-        heap->ScheduleConfirmation(/*dart_requested=*/true);
-      }
-    } else if (heap->collect_requested_.exchange(false)) {
-      TRACE_EVENT0("flutter", "FlaxCollect");
-      // JS changes need an idle collection even when all Dart targets survive.
-      // Unmarked Dart targets always trigger joint tracing independently.
-      heap->force_js_collection_ = heap->dirty_;
-      Dart_FlaxCollect(false, false);
-      heap->force_js_collection_ = false;
+    if (heap->cells_.empty()) {
+      heap->collect_requested_ = false;
+    } else if (heap->collect_requested_) {
+      heap->ScheduleConfirmation(/*dart_requested=*/true);
     }
     heap->Prune();
     Dart_ExitScope();
