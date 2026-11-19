@@ -45,14 +45,6 @@ at host checkpoints. Dart-owned shared-buffer leases and object peers are reject
 Native channel interruption precedes runtime disposal and never calls Dart from a
 foreign thread. Ordinary runtime creation retains its Flutter UI isolate check.
 
-In the staged comparison mode, ordinary V8 external-memory collection requests
-coalesce their Dart follow-ups for 8 ms on the owner runner. This avoids a full Dart pass for every transferred buffer.
-V8 accounting/collection, ordinary JS allocation pressure, forced/last-resort
-collections and direct Dart requests keep their existing paths. An actual Dart trace
-cancels pending external work, and the delayed task holds only a weak heap reference.
-The fixed point and explicit disposal are unchanged; peak memory can increase and
-individual full-collection pauses remain.
-
 Detached Worker Promise rejection callbacks queue native Promise/reason references and
 release them when the owning host checkpoint drains the records. JS event handlers run
 after the microtask checkpoint. Error locations use captured exception frames rather
