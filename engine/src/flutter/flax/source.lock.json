@@ -8,14 +8,14 @@
   "v8Revision": "e959d47215186f24e182a0503a52374c96569722",
   "targets": {
     "macos-arm64": {
-      "sdkManifestSha256": "3a230695490814e557b2b2b042ac04d8228458080c5c7c46964ac180d23b0c79",
+      "sdkManifestSha256": "22df49b443473932f4f1b45e55d629f02e85c9b5abb4c2d1595f204ca745e2c8",
       "libraries": {
         "lib/libchrome_zlib.dylib": "2ff200482b545a59b61b27c316ead839f5be1da87b882b385afa80937e0711e1",
         "lib/libthird_party_abseil-cpp_absl.dylib": "346b230db3e5c2899ba051c976b765b58c4d5f9ed785b27048d97e30a35f914b",
         "lib/libthird_party_partition_alloc_src_partition_alloc_allocator_base.dylib": "b57f7e2658c0b05e7f56e4bea04eef9440974ad7485416a32206c24550cfdb01",
         "lib/libthird_party_partition_alloc_src_partition_alloc_allocator_core.dylib": "41c61709e9c910845720cf99e4426f2f54e0cf8a90d3813fffa2cecd58ca6efd",
         "lib/libthird_party_partition_alloc_src_partition_alloc_allocator_shim.dylib": "654d803f04ffac68061fb63f80b35ede668f58895d3bf021a0b88700e8b074c7",
-        "lib/libv8.dylib": "73bf958acbfbd225534670a42d8ba6c73c780049a02ad0b8eab96913dade6549",
+        "lib/libv8.dylib": "a297d141e68730ea679fe23617b2502a93344112630f7d862312b3851bdefbb6",
         "lib/libv8_libbase.dylib": "c8b6caaf8b79ea83efa5e014a1906515a415887e2af4353aa3dc01fb32c83921",
         "lib/libv8_libplatform.dylib": "4f356affba748349bcf34e8f59acf587d286ad151caf3453ab56ab92ff2dd2f4"
       }

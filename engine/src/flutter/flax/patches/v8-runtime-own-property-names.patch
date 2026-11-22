@@ -1,0 +1,92 @@
+--- a/src/runtime/runtime-object.cc
++++ b/src/runtime/runtime-object.cc
+@@ -13,7 +13,9 @@
+ #include "src/execution/isolate-inl.h"
+ #include "src/execution/messages.h"
+ #include "src/handles/maybe-handles.h"
++#include "src/objects/descriptor-array-inl.h"
+ #include "src/objects/dictionary-inl.h"
++#include "src/objects/fixed-array-inl.h"
+ #include "src/objects/map-updater.h"
+ #include "src/objects/property-descriptor-object.h"
+ #include "src/objects/property-descriptor.h"
+@@ -106,6 +108,52 @@
+   return *keys;
+ }
+ 
++namespace {
++
++MaybeDirectHandle<FixedArray> TryGetOwnPropertyNamesFromDescriptors(
++    Isolate* isolate, DirectHandle<JSReceiver> receiver) {
++  Handle<Map> map(receiver->map(), isolate);
++  if (map->instance_type() != JS_OBJECT_TYPE || map->is_dictionary_map() ||
++      map->has_named_interceptor() || map->has_indexed_interceptor() ||
++      map->is_access_check_needed() ||
++      Cast<JSObject>(*receiver)->elements() !=
++          ReadOnlyRoots(isolate).empty_fixed_array()) {
++    return {};
++  }
++
++  // Capture the own descriptor prefix before allocation, as KeyAccumulator
++  // does. The map handle keeps this prefix live if a GC callback changes the
++  // receiver's map.
++  const int descriptor_count = map->NumberOfOwnDescriptors();
++  if (descriptor_count < 64) return {};
++  DirectHandle<DescriptorArray> descriptors(map->instance_descriptors(),
++                                            isolate);
++  uint32_t length = 0;
++  {
++    DisallowGarbageCollection no_gc;
++    for (InternalIndex i : InternalIndex::Range(descriptor_count)) {
++      if (!IsSymbol(descriptors->GetKey(i))) ++length;
++    }
++  }
++  if (length == 0) return isolate->factory()->empty_fixed_array();
++
++  // The caller will use the result as a mutable JSArray backing store.
++  DirectHandle<FixedArray> keys = isolate->factory()->NewFixedArray(length);
++  DisallowGarbageCollection no_gc;
++  if (descriptors->number_of_descriptors() < descriptor_count) return {};
++  uint32_t index = 0;
++  for (InternalIndex i : InternalIndex::Range(descriptor_count)) {
++    Tagged<Name> key = descriptors->GetKey(i);
++    if (IsSymbol(key)) continue;
++    if (index == length) return {};
++    keys->set(index++, key);
++  }
++  if (index != length) return {};
++  return keys;
++}
++
++}  // namespace
++
+ // https://tc39.es/ecma262/#sec-object.getOwnPropertyNames
+ RUNTIME_FUNCTION(Runtime_ObjectGetOwnPropertyNames) {
+   HandleScope scope(isolate);
+@@ -116,10 +164,13 @@
+   ASSIGN_RETURN_FAILURE_ON_EXCEPTION(isolate, receiver,
+                                      Object::ToObject(isolate, object));
+ 
++  DirectHandle<FixedArray> keys;
++  if (TryGetOwnPropertyNamesFromDescriptors(isolate, receiver)
++          .ToHandle(&keys)) {
++    return *keys;
++  }
++
+   // Collect the own keys for the {receiver}.
+-  // TODO(v8:9401): We should extend the fast path of KeyAccumulator::GetKeys to
+-  // also use fast path even when filter = SKIP_SYMBOLS.
+-  DirectHandle<FixedArray> keys;
+   ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
+       isolate, keys,
+       KeyAccumulator::GetKeys(isolate, receiver, KeyCollectionMode::kOwnOnly,
+@@ -147,7 +198,8 @@
+         KeyAccumulator::GetKeys(isolate, receiver, KeyCollectionMode::kOwnOnly,
+                                 ENUMERABLE_STRINGS,
+                                 GetKeysConversion::kConvertToString));
+-  } else {
++  } else if (!TryGetOwnPropertyNamesFromDescriptors(isolate, receiver)
++                  .ToHandle(&keys)) {
+     ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
+         isolate, keys,
+         KeyAccumulator::GetKeys(isolate, receiver, KeyCollectionMode::kOwnOnly,
